@@ -1,6 +1,8 @@
 """Album and artist pages, opened from the song and artist names in the player bar.
 
-Everything comes from Deezer's public catalogue, which needs no sign-in. Songs already in the library are marked and
+Songs that came from SoundCloud get their pages from SoundCloud (that's where lesser-known artists are); the rest
+from Deezer's public catalogue, with SoundCloud as the fallback when Deezer doesn't know the song or artist. Neither
+needs a sign-in. Songs already in the library are marked and
 play straight away; the rest download (matched on YouTube by length, like any Deezer or Spotify song).
 """
 import re
@@ -47,6 +49,8 @@ def find_track(title, artist, album=""):
             dt, da = M.norm(d["title"]), M.norm(d["artist"]["name"])
             if not (t == dt or t in dt or dt in t):
                 continue
+            if a and not (a in da or da in a):
+                continue  # same title, someone else's song (lesser-known artists are often not in the catalogue)
             score = 4 * (dt == t) + 3 * (bool(a) and a == da) + (bool(a) and (a in da or da in a)) \
                 + 2 * (bool(album) and M.norm(d["album"]["title"]) == M.norm(album))
             if best is None or score > best[0]:
@@ -81,7 +85,7 @@ def _hit(t, album_title="", cover=""):
             "thumb": al.get("cover_medium") or "", "deezer_id": t.get("id"), "preview": t.get("preview") or ""}
 
 
-def album_page(title="", artist="", album="", album_id=None):
+def deezer_album_page(title="", artist="", album="", album_id=None):
     if not album_id:
         d = find_track(title, artist, album)
         if d:
@@ -111,7 +115,7 @@ def album_page(title="", artist="", album="", album_id=None):
             "link": a.get("link", "")}
 
 
-def artist_page(name="", artist_id=None, title=""):
+def deezer_artist_page(name="", artist_id=None, title=""):
     artist_id = artist_id or find_artist_id(name, title)
     if not artist_id:
         raise LookupError(f"Couldn't find {first_artist(name) or 'that artist'} in the catalogue.")
@@ -137,6 +141,225 @@ def artist_page(name="", artist_id=None, title=""):
             "related": [{"id": r["id"], "title": r.get("name", ""), "sub": f"{int(r.get('nb_fan') or 0):,} fans",
                          "image": r.get("picture_medium") or ""} for r in related.get("data", [])],
             "link": info.get("link", "")}
+
+
+# --------------------------------------------------------------------------- #
+# SoundCloud: where lesser-known artists actually are
+# --------------------------------------------------------------------------- #
+
+SC_URL = re.compile(r"https?://(?:www\.|m\.)?soundcloud\.com/[^\s?#]+")
+SC_KIND = {"album": "Album", "ep": "EP", "single": "Single", "compilation": "Compilation"}
+
+
+def sc_url(text):
+    """The SoundCloud link in a stored source (some have the track's description stuck on the end)."""
+    m = SC_URL.search(text or "")
+    return m.group(0).rstrip("/") if m else ""
+
+
+def sc(path):
+    """SoundCloud's own web API (the same one its site uses), with the key its site uses."""
+    import json
+    import urllib.error
+    import websearch as W
+    for fresh in (False, True):
+        try:
+            sep = "&" if "?" in path else "?"
+            return json.loads(W._get(f"https://api-v2.soundcloud.com/{path}{sep}client_id={W._sc_client_id(fresh)}"))
+        except urllib.error.HTTPError as e:
+            if e.code not in (401, 403) or fresh:
+                raise
+
+
+def _art(url, size):
+    return (url or "").replace("-large.", f"-{size}.")
+
+
+def _year(x):
+    return (x.get("release_date") or x.get("display_date") or x.get("published_at") or x.get("created_at") or "")[:4]
+
+
+def _sc_hit(t, album=""):
+    user = t.get("user") or {}
+    protocols = [c.get("format", {}).get("protocol", "") for c in (t.get("media") or {}).get("transcodings", [])]
+    art = t.get("artwork_url") or user.get("avatar_url") or ""
+    return {"source": "SoundCloud", "title": t.get("title") or "",
+            "artist": (t.get("publisher_metadata") or {}).get("artist") or user.get("username") or "", "album": album,
+            "duration": round((t.get("full_duration") or t.get("duration") or 0) / 1000),
+            "url": t.get("permalink_url") or "",
+            # DRM-only or 30-second-preview tracks download the YouTube match instead
+            "locked": t.get("policy") == "SNIP" or (bool(protocols) and all("encrypted" in p for p in protocols)),
+            "cover": _art(art, "t500x500"), "thumb": _art(art, "t200x200"), "preview": "", "sc_id": t.get("id")}
+
+
+def _sc_tracks(tracks):
+    """A playlist only sends the first few tracks in full; the rest come as ids, fetched here in order."""
+    have = {t["id"]: t for t in tracks if t.get("title")}
+    missing = [t["id"] for t in tracks if t["id"] not in have]
+    for n in range(0, len(missing), 50):
+        for t in sc("tracks?ids=" + ",".join(str(i) for i in missing[n:n + 50])):
+            have[t["id"]] = t
+    return [have[t["id"]] for t in tracks if t["id"] in have]
+
+
+def _sc_count(n, word):
+    n = int(n or 0)
+    text = f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.1f}K".replace(".0K", "K") if n >= 1e3 else str(n)
+    return f"{text} {word}{'' if n == 1 else 's'}"
+
+
+def sc_album_page(url="", playlist_id=None, title=""):
+    """The album (or EP) a SoundCloud track is on, or the track itself with more from its uploader."""
+    track = None
+    if playlist_id:
+        p = sc(f"playlists/{playlist_id}")
+    else:
+        got = sc("resolve?url=" + urllib.parse.quote(url))
+        if got.get("kind") == "playlist":
+            p = got
+        else:
+            track = got
+            albums = sc(f"tracks/{track['id']}/albums?limit=5").get("collection", [])
+            p = sc(f"playlists/{albums[0]['id']}") if albums else None
+    if p is None:  # not on an album: the song as a single, then the newest from the same account
+        user = track.get("user") or {}
+        more = [t for t in sc(f"users/{user['id']}/tracks?limit=12").get("collection", []) if t["id"] != track["id"]]
+        h = _sc_hit(track)
+        h["current"] = True
+        bits = [b for b in (_year(track), clock((track.get("full_duration") or track.get("duration") or 0) / 1000),
+                            track.get("genre") or "", _sc_count(track.get("playback_count"), "play")) if b]
+        return {"kind": "album", "id": f"sc:t{track['id']}", "label": "Single", "title": track.get("title", ""),
+                "artist": user.get("username", ""), "artist_id": f"sc:{user['id']}", "facts": "  ·  ".join(bits),
+                "image": h["cover"], "round": False, "tracks": [h] + [_sc_hit(t) for t in more[:10]],
+                "section": f"This song, and more from {user.get('username', 'them')}",
+                "link": track.get("permalink_url", "")}
+    user = p.get("user") or {}
+    tracks = _sc_tracks(p.get("tracks") or [])
+    hits = []
+    for n, t in enumerate(tracks, 1):
+        h = _sc_hit(t, p.get("title", ""))
+        h["num"] = n
+        h["current"] = (track is not None and t["id"] == track["id"]) or (bool(title) and M.norm(h["title"]) == M.norm(title))
+        hits.append(h)
+    art = p.get("artwork_url") or (tracks[0].get("artwork_url") if tracks else "") or user.get("avatar_url") or ""
+    kind = SC_KIND.get(p.get("set_type") or "", "Album" if p.get("is_album") else "Playlist")
+    bits = [b for b in (_year(p), f"{len(hits)} song{'' if len(hits) == 1 else 's'}",
+                        clock((p.get("duration") or 0) / 1000), p.get("label_name") or "") if b]
+    return {"kind": "album", "id": f"sc:{p['id']}", "label": kind, "title": p.get("title", ""),
+            "artist": user.get("username", ""), "artist_id": f"sc:{user['id']}", "facts": "  ·  ".join(bits),
+            "image": _art(art, "t500x500"), "round": False, "tracks": hits, "section": "Songs",
+            "link": p.get("permalink_url", "")}
+
+
+def sc_find_user(name):
+    """The SoundCloud account called exactly this, if there is one."""
+    want = M.norm(first_artist(name))
+    if not want:
+        return None
+    for u in sc("search/users?limit=20&q=" + urllib.parse.quote(first_artist(name))).get("collection", []):
+        named = want in (M.norm(u.get("username", "")), M.norm(u.get("permalink", "").replace("-", " ")))
+        if named and (u.get("track_count") or 0) > 0 and (u.get("followers_count") or 0) >= 10:
+            return u["id"]  # a real, active account: empty namesakes are common
+    return None
+
+
+def sc_find_track(title, artist):
+    """A SoundCloud upload of this song (for songs Deezer doesn't know)."""
+    t, a = M.norm(title), M.norm(first_artist(artist))
+    for x in sc("search/tracks?limit=15&q=" + urllib.parse.quote(f"{first_artist(artist)} {title}".strip())).get("collection", []):
+        xt = M.norm(x.get("title", ""))
+        by = M.norm((x.get("publisher_metadata") or {}).get("artist") or "") + " " + M.norm((x.get("user") or {}).get("username", ""))
+        if (xt == t or xt.endswith(" " + t) or t in xt) and (not a or a in by or a in xt):
+            return x
+    return None
+
+
+def sc_artist_page(user_id=None, name="", url=""):
+    uid = user_id
+    if not uid and url:
+        track = sc("resolve?url=" + urllib.parse.quote(url))
+        uploader = (track.get("user") or {}) if track.get("kind") == "track" else (track.get("user") or {})
+        want = M.norm(first_artist(name))
+        # the uploader is often a label or a reposting account: prefer an account with the artist's own name
+        if want and want not in (M.norm(uploader.get("username", "")), M.norm(uploader.get("permalink", "")) ):
+            uid = sc_find_user(name)
+        uid = uid or uploader.get("id")
+    if not uid and name:
+        uid = sc_find_user(name)
+    if not uid:
+        raise LookupError(f"Couldn't find {first_artist(name) or 'that artist'} on SoundCloud either.")
+    with ThreadPoolExecutor(6) as pool:
+        info, top, albums, lists, latest, related = pool.map(lambda p: sc(p), (
+            f"users/{uid}", f"users/{uid}/toptracks?limit=10", f"users/{uid}/albums?limit=50",
+            f"users/{uid}/playlists_without_albums?limit=30", f"users/{uid}/tracks?limit=10",
+            f"users/{uid}/relatedartists?limit=12"))
+    popular = top.get("collection") or []
+    shelf = []
+    for p in (albums.get("collection") or []) + (lists.get("collection") or []):
+        kind = SC_KIND.get(p.get("set_type") or "", "Album" if p.get("is_album") else "Playlist")
+        art = p.get("artwork_url") or (p.get("user") or {}).get("avatar_url") or ""
+        shelf.append({"id": f"sc:{p['id']}", "title": p.get("title", ""),
+                      "sub": "  ·  ".join(b for b in (_year(p), kind) if b), "image": _art(art, "t300x300")})
+    bits = [_sc_count(info.get("followers_count"), "follower"), _sc_count(info.get("track_count"), "track"),
+            info.get("city") or ""]
+    return {"kind": "artist", "id": f"sc:{uid}", "label": "Artist on SoundCloud", "title": info.get("username", name),
+            "facts": "  ·  ".join(b for b in bits if b), "image": _art(info.get("avatar_url"), "t500x500"),
+            "round": True, "tracks": [_sc_hit(t) for t in (popular or latest.get("collection") or [])[:10]],
+            "section": "Popular" if popular else "Latest uploads", "albums": shelf,
+            "related": [{"id": f"sc:{r['id']}", "title": r.get("username", ""),
+                         "sub": _sc_count(r.get("followers_count"), "follower"),
+                         "image": _art(r.get("avatar_url"), "t300x300")} for r in related.get("collection", [])],
+            "link": info.get("permalink_url", "")}
+
+
+# --------------------------------------------------------------------------- #
+# Which catalogue: SoundCloud for SoundCloud songs (and anything Deezer doesn't know), Deezer otherwise
+# --------------------------------------------------------------------------- #
+
+def album_page(title="", artist="", album="", album_id=None, url=""):
+    if str(album_id or "").startswith("sc:t"):
+        return sc_album_page(url=sc_track_url(album_id[4:]), title=title)
+    if str(album_id or "").startswith("sc:"):
+        return sc_album_page(playlist_id=album_id[3:], title=title)
+    link = sc_url(url)
+    if link and not album_id:
+        try:
+            return sc_album_page(url=link, title=title)
+        except Exception:
+            pass  # removed from SoundCloud, say: try the catalogue
+    try:
+        return deezer_album_page(title, artist, album, album_id)
+    except LookupError:
+        found = None if album_id or not title else sc_find_track(title, artist)
+        if found:
+            return sc_album_page(url=found["permalink_url"], title=title)
+        raise
+
+
+def sc_track_url(track_id):
+    return sc(f"tracks/{track_id}").get("permalink_url", "")
+
+
+def artist_page(name="", artist_id=None, title="", url=""):
+    if str(artist_id or "").startswith("sc:"):
+        return sc_artist_page(user_id=artist_id[3:])
+    link = sc_url(url)
+    if link and not artist_id:
+        try:
+            return sc_artist_page(name=name, url=link)
+        except Exception:
+            pass
+    if title and not artist_id and not find_track(title, name):
+        # the catalogue doesn't have this song by this artist, so a namesake there is likely someone else
+        found = sc_find_track(title, name)
+        if found:
+            return sc_artist_page(name=name, url=found["permalink_url"])
+    try:
+        return deezer_artist_page(name, artist_id, title)
+    except LookupError:
+        if artist_id or not name:
+            raise
+        return sc_artist_page(name=name)
 
 
 class Load(QThread):
@@ -229,6 +452,69 @@ class Tile(QStyledItemDelegate):
         p.restore()
 
 
+def placeholder(size, round_):
+    """A quiet stand-in for a picture that's still on its way (initials would look like a real picture)."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    path = QPainterPath()
+    if round_:
+        path.addEllipse(QRectF(0, 0, size, size))
+    else:
+        path.addRoundedRect(QRectF(0, 0, size, size), 16, 16)
+    p.fillPath(path, QColor(255, 255, 255, 18))
+    p.end()
+    return pm
+
+
+class Skeleton(QWidget):
+    """Rows of soft pulsing blocks where the songs will appear, while a page loads."""
+    ROWS, ROW_H = 6, 70
+
+    def __init__(self):
+        super().__init__()
+        from PyQt5.QtCore import QElapsedTimer, QTimer
+        self.setFixedHeight(self.ROWS * self.ROW_H + 4)
+        self.clock = QElapsedTimer()
+        self.timer = QTimer(self, interval=50)
+        self.timer.timeout.connect(self.update)
+        self.hide()
+
+    def start(self):
+        self.clock.start()
+        self.timer.start()
+        self.show()
+
+    def stop(self):
+        self.timer.stop()
+        self.hide()
+
+    def paintEvent(self, _):
+        import math
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        t = self.clock.elapsed() / 1000 if self.clock.isValid() else 0
+        widths = (0.42, 0.3, 0.5, 0.36, 0.46, 0.28)
+        for n in range(self.ROWS):
+            # a slow wave runs down the rows
+            a = int(14 + 10 * (0.5 + 0.5 * math.sin(t * 3.2 - n * 0.6)))
+            c = QColor(255, 255, 255, a)
+            top = n * self.ROW_H + 2
+            box = QRectF(11, top + 10, 50, 50)
+            path = QPainterPath()
+            path.addRoundedRect(box, 9, 9)
+            p.fillPath(path, c)
+            w = self.width() - 200
+            for y, h, frac in ((top + 18, 12, widths[n]), (top + 40, 10, widths[n] * 0.6)):
+                bar = QPainterPath()
+                bar.addRoundedRect(QRectF(box.right() + 14, y, max(40, w * frac), h), h / 2, h / 2)
+                p.fillPath(bar, c)
+            pill = QPainterPath()
+            pill.addRoundedRect(QRectF(self.width() - 64, top + 25, 40, 12), 6, 6)
+            p.fillPath(pill, c)
+
+
 class Shelf(QListWidget):
     """A sideways row of tiles; the mouse wheel scrolls it sideways."""
     picked = pyqtSignal(object)
@@ -298,7 +584,7 @@ class Page(QScrollArea):
         hero.setSpacing(24)
         self.cover = QLabel()
         self.cover.setFixedSize(184, 184)
-        hero.addWidget(self.cover, 0, Qt.AlignTop)
+        hero.addWidget(self.cover, 0, Qt.AlignVCenter)
         words = QVBoxLayout()
         words.setSpacing(4)
         words.addStretch()
@@ -325,6 +611,7 @@ class Page(QScrollArea):
         words.addWidget(self.facts)
         words.addSpacing(10)
         words.addLayout(buttons)
+        words.addStretch()  # stretch above and below: the words sit centred beside the picture, loading or not
         hero.addLayout(words, 1)
         lay.addLayout(hero)
         lay.addSpacing(14)
@@ -334,6 +621,8 @@ class Page(QScrollArea):
         lay.addWidget(self.message)
         self.songs_head = QLabel("", objectName="big")
         lay.addWidget(self.songs_head)
+        self.skeleton = Skeleton()  # stand-in rows while a page loads
+        lay.addWidget(self.skeleton)
         self.songs = QListWidget()
         self.songs.setItemDelegate(ui.HitRow(self.songs, buttons=True))  # the window sets its status()
         self.songs.setMouseTracking(True)
@@ -364,20 +653,26 @@ class Page(QScrollArea):
         self.back_btn.setText("‹  Back" if can_go_back else "‹  Back to library")
         self.kind.setText(kind.upper())
         self.title.setText(title or "…")
-        self.cover.setPixmap(ui.tile_pixmap(title or "?", 184, 184, 92 if kind == "artist" else 16, 54))
-        for w in (self.by, self.get_btn, self.songs_head, self.songs, self.hint, self.albums_head, self.albums,
+        self.cover.setPixmap(placeholder(184, kind == "artist"))
+        for w in (self.by, self.get_btn, self.songs, self.hint, self.albums_head, self.albums,
                   self.related_head, self.related):
             w.hide()
+        self.songs_head.setText("Popular" if kind == "artist" else "Songs")
+        self.songs_head.show()
+        self.skeleton.start()
         self.facts.setText("Looking it up…")
         self.message.hide()
         self.verticalScrollBar().setValue(0)
 
     def failed(self, text):
+        self.skeleton.stop()
+        self.songs_head.hide()
         self.facts.setText("")
         self.message.setText(text)
         self.message.show()
 
     def show_page(self, page, can_go_back):
+        self.skeleton.stop()
         self.page = page
         self.back_btn.setText("‹  Back" if can_go_back else "‹  Back to library")
         pics = page.get("pictures", {})
@@ -420,8 +715,9 @@ class Page(QScrollArea):
             missing += not h["have"]
             it.setData(Qt.UserRole, h)
         rows = self.songs.count()
-        row_h = 58 if self.page["kind"] == "album" else 70
-        self.songs.setFixedHeight(rows * row_h + 4)
+        # numbered album rows are shorter than rows with a cover; a page can mix both
+        self.songs.setFixedHeight(sum(58 if (self.songs.item(n).data(Qt.UserRole) or {}).get("num") else 70
+                                      for n in range(rows)) + 4)
         self.get_btn.setText(f"Download the {missing} you don't have" if missing < rows else
                              ("Download it" if rows == 1 else f"Download all {rows}"))
         self.get_btn.setVisible(bool(missing))

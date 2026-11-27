@@ -2255,6 +2255,13 @@ class Window(QWidget):
             self.say({"off": f"{r.app}: loop off", "all": f"{r.app}: looping the playlist",
                       "one": f"Looping {r.title}"}[mode], 2500)
             return self.show_switches()
+        # Stash's own song: off -> loop the list -> loop this song -> off
+        self.repeat = {"off": "all", "all": "one", "one": "off"}[self.repeat]
+        self.lib.settings["repeat"] = self.repeat
+        self.lib.save_settings()
+        self.show_switches()
+        self.say({"off": "Loop off: stops after this song", "all": "Looping the list: plays on through this view",
+                  "one": "Looping this song"}[self.repeat], 2500)
 
     def check_repeat(self, app_id, mode, retry):
         """Did the player really switch its loop? Ask once more if not, then say so."""
@@ -2272,14 +2279,13 @@ class Window(QWidget):
             self.repeat_hold = None
             self.show_switches()
             self.say(f"{t.app} didn't switch on playlist loop. Turn it on in {t.app} itself.", 5000)
+        elif mode == "off":
+            self.repeat_hold = None
+            self.show_switches()
+            self.say(f"{t.app} didn't switch its loop off. Turn it off in {t.app} itself.", 5000)
         else:
             self.repeat_hold = None  # loop one still works: Stash rewinds the song itself
             self.show_switches()
-        self.repeat = {"off": "all", "all": "one", "one": "off"}[self.repeat]
-        self.lib.settings["repeat"] = self.repeat
-        self.show_switches()
-        self.say({"off": "Loop off: stops after this song", "all": "Looping the list: plays on through this view",
-                  "one": "Looping this song"}[self.repeat], 2500)
 
     def show_switches(self):
         r = self.remote() if self.heard else None
@@ -2673,29 +2679,30 @@ class Window(QWidget):
 
     # ---- album and artist pages ------------------------------------------
     def bar_song(self):
-        """(title, artist, album) of the song the player bar shows, or None."""
+        """(title, artist, album, source link) of the song the player bar shows, or None."""
         r = self.remote()
         if r:
             title, artist = r.title, r.artist
             if r.browser and " - " in title and (not artist or M.norm(artist) in M.norm(title)):
                 artist, title = title.split(" - ", 1)  # "Artist - Title" uploaded by the artist's channel
-            return title, artist, r.album
+            return title, artist, r.album, ""
         item = next((i for i in self.items if i.path == self.current), None)
         if item and is_audio(item.path):
-            return self.title(item), self.artist(item), self.meta.get(item.fid).get("album", "")
+            m = self.meta.get(item.fid)
+            return self.title(item), self.artist(item), m.get("album", ""), m.get("url") or m.get("info_url") or ""
         return None
 
     def bar_clicked(self):
         song = self.bar_song()
         if not song:
             return
-        title, artist, album = song
+        title, artist, album, link = song
         if self.bar_target == "artist":
-            if not artist:
+            if not artist and not browse.sc_url(link):  # a SoundCloud song's uploader will do
                 return self.say("No artist is known for this song. Use Song info to add one.")
-            self.open_page("artist", fresh=True, name=artist, title=title)
+            self.open_page("artist", fresh=True, name=artist, title=title, url=link)
         else:
-            self.open_page("album", fresh=True, title=title, artist=artist, album=album)
+            self.open_page("album", fresh=True, title=title, artist=artist, album=album, url=link)
 
     def open_page(self, kind, fresh=False, **args):
         if fresh:
@@ -2749,7 +2756,7 @@ class Window(QWidget):
 
     def browse_get_all(self, hits):
         for h in hits:
-            self.queue_download(lambda h=h: WS.Get(h, self.lib), h["title"], preview.key(h),
+            self.queue_download(lambda h=h: WS.job_for(h, self.lib), h["title"], preview.key(h),
                                 check=lambda h=h: bool(self.in_library(h)))
 
     def toggle_remote(self, t):
