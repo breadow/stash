@@ -1,4 +1,4 @@
-"""Listening effects: nightcore, slowed, reverb, bass and friends, rendered with ffmpeg."""
+"""Listening effects: nightcore, slowed, reverb, bass, radio, karaoke and friends, rendered with ffmpeg."""
 import hashlib
 import json
 import os
@@ -15,21 +15,22 @@ IR = FOLDER / "room-v1.wav"
 RATE = 44100
 KEEP = 6  # rendered songs kept around, so flipping back and forth is instant
 
-PLAIN = {"speed": 1.0, "pitch": 0, "follow": True, "reverb": 0, "bass": 0, "muffle": 0, "spin": 0}
+PLAIN = {"speed": 1.0, "pitch": 0, "follow": True, "reverb": 0, "bass": 0, "muffle": 0, "spin": 0, "radio": 0,
+         "karaoke": 0}
 
 # name -> changes from PLAIN. "follow" means pitch moves with speed, like a record played fast or slow.
 PRESETS = [
     ("Normal", {}),
     ("Nightcore", {"speed": 1.25, "bass": 15}),
-    ("Sped up", {"speed": 1.15}),
     ("Slowed", {"speed": 0.85}),
     ("Slowed + Reverb", {"speed": 0.82, "reverb": 50}),
-    ("Daycore", {"speed": 0.75, "reverb": 30}),
     ("Vaporwave", {"speed": 0.78, "reverb": 45, "muffle": 22}),
     ("Bass boosted", {"bass": 70}),
-    ("8D audio", {"spin": 45, "reverb": 25}),
+    ("8D audio", {"spin": 55, "reverb": 25}),
     ("Lo-fi", {"speed": 0.95, "muffle": 48, "reverb": 15}),
     ("Muffled", {"muffle": 82, "reverb": 30}),
+    ("Radio", {"radio": 70}),
+    ("Karaoke", {"karaoke": 100}),
     ("Higher key", {"pitch": 3, "follow": False}),
 ]
 
@@ -38,7 +39,8 @@ def full(fx):
     out = dict(PLAIN)
     out.update({k: v for k, v in (fx or {}).items() if k in PLAIN})
     out["speed"] = round(min(1.6, max(0.5, float(out["speed"]))), 2)
-    for k, lo, hi in (("pitch", -12, 12), ("reverb", 0, 100), ("bass", 0, 100), ("muffle", 0, 100), ("spin", 0, 100)):
+    for k, lo, hi in (("pitch", -12, 12), ("reverb", 0, 100), ("bass", 0, 100), ("muffle", 0, 100), ("spin", 0, 100),
+                      ("radio", 0, 100), ("karaoke", 0, 100)):
         out[k] = int(min(hi, max(lo, round(float(out[k])))))
     out["follow"] = bool(out["follow"])
     return out
@@ -112,15 +114,43 @@ def graph(fx, hq=False):
                 chain.append(f"atempo={step}")
                 left /= step
             chain.append(f"atempo={left:.5f}")
+    parts = ["[0:a]" + ",".join(chain) + "[sp]"]
+    last = "sp"
+    if fx["karaoke"]:
+        # The Nightcore FX extension's vocal remover: vocals usually sit dead centre, so the mid (L+R)/2 is taken out
+        # of each ear on its own (the music keeps its stereo width), then the mid's low end goes back in so kick and
+        # bass survive. Strength scales how much of the mid is removed.
+        k = fx["karaoke"] / 100
+        parts += ["[sp]asplit=2[k0][k1]",
+                  f"[k0]pan=stereo|c0={1 - k / 2:.4f}*c0-{k / 2:.4f}*c1|c1={1 - k / 2:.4f}*c1-{k / 2:.4f}*c0[ks]",
+                  f"[k1]pan=mono|c0=0.5*c0+0.5*c1,lowpass=f=150,lowpass=f=150,volume={k:.4f},"
+                  "pan=stereo|c0=c0|c1=c0[kb]",
+                  "[ks][kb]amix=inputs=2:weights='1 1':normalize=0[kar]"]
+        last = "kar"
+    chain = ["anull"]
     if fx["bass"]:
         chain.append(f"bass=g={fx['bass'] * 0.14:.2f}:f=95:w=0.7")
     if fx["muffle"]:
         cut = 20000 * (380 / 20000) ** (fx["muffle"] / 100)
         chain += [f"lowpass=f={cut:.0f}", f"lowpass=f={cut:.0f}"]
+    if fx["radio"]:
+        # a radio, not a phone: trimmed lows and highs, a little forward in the mids, mostly mono, evened out
+        r = fx["radio"] / 100
+        low, high = 20 * (320 / 20) ** r, 20000 * (4200 / 20000) ** r
+        m = 0.35 * r  # how much each ear borrows from the other
+        chain += [f"highpass=f={low:.0f}:poles=2", f"lowpass=f={high:.0f}:poles=2",
+                  f"equalizer=f=1700:t=q:w=1.1:g={3.5 * r:.2f}",
+                  f"pan=stereo|c0={1 - m:.3f}*c0+{m:.3f}*c1|c1={m:.3f}*c0+{1 - m:.3f}*c1",
+                  f"acompressor=threshold={0.25 - 0.13 * r:.3f}:ratio={1 + 2.5 * r:.2f}:attack=8:release=120:makeup={1 + 0.6 * r:.2f}"]
     if fx["spin"]:
-        chain.append(f"apulsator=mode=sine:hz={0.05 + 0.22 * fx['spin'] / 100:.3f}:amount={0.55 + 0.4 * fx['spin'] / 100:.2f}",
-                  f"volume={1 + 0.5 * fx['spin'] / 100:.2f}")  # panning costs loudness
-    parts = ["[0:a]" + ",".join(chain) + "[pre]"]
+        # 8D: the whole song circles your head. It's folded to the middle first, or each side only gets louder and
+        # quieter in place instead of moving.
+        s = fx["spin"] / 100
+        fold = 0.5 * min(1.0, 0.4 + s)
+        chain += [f"pan=stereo|c0={1 - fold:.3f}*c0+{fold:.3f}*c1|c1={fold:.3f}*c0+{1 - fold:.3f}*c1",
+                  f"apulsator=mode=sine:hz={0.06 + 0.16 * s:.3f}:amount={0.6 + 0.38 * s:.2f}:offset_l=0:offset_r=0.5",
+                  f"volume={1 + 0.6 * s:.2f}"]  # panning costs loudness
+    parts.append(f"[{last}]" + ",".join(chain) + "[pre]")
     last = "pre"
     if fx["reverb"]:
         wet = 0.9 * fx["reverb"] / 100
@@ -147,7 +177,8 @@ def _ffmpeg(src, fx, args, hq=False):
 
 def cached(src, fx):
     st = os.stat(src)
-    key = json.dumps([str(src), st.st_mtime_ns, st.st_size, full(fx)], sort_keys=True)
+    # the filter recipe itself is part of the key, so improving an effect never replays an old render of it
+    key = json.dumps([str(src), st.st_mtime_ns, st.st_size, full(fx), graph(fx)], sort_keys=True)
     return FOLDER / (hashlib.sha1(key.encode("utf-8")).hexdigest()[:20] + ".wav")
 
 

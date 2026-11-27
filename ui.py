@@ -1203,7 +1203,8 @@ class FxPanel(QFrame):
     revert = pyqtSignal()
 
     DIALS = [("speed", "Speed", 50, 160), ("pitch", "Pitch", -12, 12), ("reverb", "Reverb", 0, 100),
-             ("bass", "Bass", 0, 100), ("muffle", "Muffle", 0, 100), ("spin", "8D spin", 0, 100)]
+             ("bass", "Bass", 0, 100), ("muffle", "Muffle", 0, 100), ("spin", "8D spin", 0, 100),
+             ("radio", "Radio", 0, 100), ("karaoke", "Karaoke", 0, 100)]
 
     def __init__(self, presets, parent=None):
         from PyQt5.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QVBoxLayout
