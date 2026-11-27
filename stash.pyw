@@ -642,11 +642,18 @@ class SettingsDialog(QDialog):
         outer.addSpacing(14)
         self.pages = QStackedWidget()
         outer.addWidget(self.pages, 1)
-        page = QWidget()
+        # scrolls like the patch notes, so a short screen never squashes the rows into each other
+        page = QWidget(objectName="notesbox")
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(0, 0, 8, 0)
         lay.setSpacing(0)
-        self.pages.addWidget(page)
+        self.set_scroll = QScrollArea(objectName="notes")
+        self.set_scroll.setWidgetResizable(True)
+        self.set_scroll.setFrameShape(QFrame.NoFrame)
+        self.set_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.set_scroll.setWidget(page)
+        self.set_page = page
+        self.pages.addWidget(self.set_scroll)
         self.notes_loaded, self.notes_thread = False, None
 
         # -- Library
@@ -921,6 +928,24 @@ class SettingsDialog(QDialog):
         self.restart_btn.setVisible(status == "staged")
         self.check.setVisible(status != "staged")
         self.check.setEnabled(status != "checking")
+
+    def fit_page(self):
+        """The settings page keeps the full height its rows need, so a short window scrolls instead of squashing
+        them (wrapped descriptions otherwise get squeezed into each other)."""
+        lay, w = self.set_page.layout(), self.set_scroll.viewport().width()
+        need = lay.heightForWidth(w) if lay.hasHeightForWidth() and w > 0 else -1
+        need = max(need, lay.minimumSize().height(), 0 if need > 0 else self.set_page.sizeHint().height())
+        if self.set_page.minimumHeight() != need:
+            self.set_page.setMinimumHeight(need)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(0, self.fit_page)
+        QTimer.singleShot(0, self.update)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        QTimer.singleShot(0, self.fit_page)
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -2070,7 +2095,21 @@ class Window(QWidget):
         if not item:
             return
         if item.path == self.current and autoplay:
-            return self.toggle()
+            if self.remote() is None:
+                return self.toggle()  # the bar is on this song already: play / pause it
+            # the bar was steering Spotify / the browser (picked from Last played): playing your own song takes it
+            # back, rather than play / pausing the other app
+            self.last_active, self.remote_app, self.remote_shown = "local", None, None
+            self.show_now(item)
+            if not self.player.media().isNull() or self.wanted or self.seek_after:
+                if self.wanted:
+                    self.wanted = (self.wanted[0], True, self.wanted[2])
+                elif self.seek_after:
+                    self.seek_after = (self.seek_after[0], True)
+                else:
+                    self.player.play()
+                return self.refresh_bar()
+            self.current = None  # nothing loaded any more: start it again below
         if os.path.splitext(item.path)[1].lower() not in L.AUDIO | L.VIDEO:
             os.startfile(item.path)
             return
@@ -3557,8 +3596,19 @@ class Window(QWidget):
     def open_settings(self, *_):
         if not self.settings_dialog:
             self.settings_dialog = SettingsDialog(self)
-        self.settings_dialog.refresh()
-        self.settings_dialog.show()
+        d = self.settings_dialog
+        d.refresh()
+        # sized and placed the first time only: resizing the hidden window again on a scaled display left a white
+        # strip at the bottom when it was reopened. After that it opens where and how it was left.
+        if not getattr(d, "placed", False):
+            d.placed = True
+            room = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+            want = d.set_page.sizeHint().height() + 150
+            d.resize(d.width(), max(420, min(want, int(room.height() * 0.9))))
+            c = self.geometry().center()
+            d.move(max(room.left(), min(c.x() - d.width() // 2, room.right() - d.width())),
+                   max(room.top(), min(c.y() - d.height() // 2, room.bottom() - d.height())))
+        d.show()
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()
 
