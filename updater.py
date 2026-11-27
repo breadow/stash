@@ -143,3 +143,24 @@ def relaunch(extra_args=()):
     args = [a for a in sys.argv[1:] if a not in extra_args] + list(extra_args)
     subprocess.Popen([str(pythonw if pythonw.exists() else sys.executable), str(APP / "stash.pyw"), *args],
                      creationflags=NOWIN, cwd=str(APP))
+
+
+NOTES = DATA / "patchnotes.json"
+
+
+def release_notes():
+    """([{version, date, notes}] newest first, problem). Saved each time, so they still show when offline."""
+    if not ("/" in REPO and not REPO.startswith("OWNER/")):
+        return [], "Patch notes aren't set up for this copy."
+    try:
+        data = json.loads(_get(f"https://api.github.com/repos/{REPO}/releases?per_page=20"))
+        out = [{"version": r["tag_name"].lstrip("vV"), "date": (r.get("published_at") or "")[:10],
+                "notes": (r.get("body") or "").strip()} for r in data if not r.get("draft")]
+        DATA.mkdir(parents=True, exist_ok=True)
+        NOTES.write_text(json.dumps(out), "utf-8")
+        return out, ""
+    except Exception:
+        try:
+            return json.loads(NOTES.read_text("utf-8")), "Offline, so these are the notes from last time."
+        except (OSError, ValueError):
+            return [], "Couldn't load the patch notes right now. Try again in a bit."

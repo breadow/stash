@@ -39,6 +39,8 @@ class Track:
     can_seek: bool = False
     can_next: bool = False
     can_prev: bool = False
+    repeat: int = 0  # the player's own loop setting: 0 off, 1 this song, 2 the list
+    can_repeat: bool = False
 
     def now(self):
         """Where the song is this instant: players only report now and then, so run the clock in between."""
@@ -93,7 +95,8 @@ class Listener(QThread):
                     tracks = await self.read(manager)
                 except Exception:
                     tracks = []  # a player closed while we were reading it
-                state = [(t.key, t.playing, len(t.cover), round(t.position), t.can_seek, t.can_next) for t in tracks]
+                state = [(t.key, t.playing, len(t.cover), round(t.position), t.can_seek, t.can_next, t.repeat)
+                         for t in tracks]
                 if self.wanted:
                     self.wanted = False
                     self.snapshot.emit(tracks)
@@ -115,6 +118,9 @@ class Listener(QThread):
                     await s.try_skip_next_async()
                 elif action == "previous":
                     await s.try_skip_previous_async()
+                elif action == "repeat":
+                    from winrt.windows.media import MediaPlaybackAutoRepeatMode
+                    await s.try_change_auto_repeat_mode_async(MediaPlaybackAutoRepeatMode(value))
                 elif action == "seek":
                     await s.try_change_playback_position_async(int(value * 10_000_000))  # 100 ns steps
             except Exception:
@@ -150,12 +156,16 @@ class Listener(QThread):
                     t.updated = time.time()
                 t.can_seek = bool(ctl.is_playback_position_enabled) and end > 0
                 t.can_next, t.can_prev = bool(ctl.is_next_enabled), bool(ctl.is_previous_enabled)
+                t.can_repeat = bool(ctl.is_repeat_enabled)
+                t.repeat = int(info.auto_repeat_mode or 0) if t.can_repeat else 0
             except Exception:
                 pass
             t.cover = await self.cover(t.key, p.thumbnail)
             out.append(t)
         # what you can hear first; a music app wins a tie with a browser tab
-        out.sort(key=lambda t: (not t.playing, t.browser))
+        # A steady order, so rows don't swap places when something starts or stops: music apps (Spotify) on top,
+        # then browser tabs, the playing tab first. (What's playing is looked up by state, not by position.)
+        out.sort(key=lambda t: (t.browser, not t.playing if t.browser else 0, t.app.lower()))
         return out
 
     async def cover(self, key, ref):

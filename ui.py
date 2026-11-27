@@ -130,6 +130,11 @@ QLabel#key {{{{ font-family:'{{SEMI}}'; font-size:11px; color:{TEXT}; background
                border:1px solid rgba(255,255,255,44); border-bottom:2px solid rgba(255,255,255,30); border-radius:6px;
                padding:2px 7px; }}}}
 QLabel#plus {{{{ font-size:11px; }}}}
+QPushButton#tab {{{{ background:rgba(255,255,255,14); border:1px solid rgba(255,255,255,24); border-radius:16px;
+                   padding:7px 18px; margin-left:6px; }}}}
+QPushButton#tab:hover {{{{ background:rgba(255,255,255,30); }}}}
+QPushButton#tab:checked {{{{ background:{TEXT}; color:{BG}; border-color:{TEXT}; font-family:'{{SEMI}}'; }}}}
+QScrollArea#notes, QWidget#notesbox {{{{ background:transparent; }}}}
 QLabel#fxhead {{{{ font-family:'{{BIG}}','Segoe UI'; font-size:17px; }}}}
 QLabel#fxvalue {{{{ font-family:'{{MEDIUM}}'; color:{TEXT}; }}}}
 """
@@ -550,7 +555,8 @@ class Row(QStyledItemDelegate):
         m = win.meta.get(item.fid)
         sec = m.get("duration") or 0
         values = {"title": win.title(item), "artist": m.get("artist") or "", "album": m.get("album") or "",
-                  "category": item.category if not item.linked else os.path.basename(os.path.dirname(item.path)),
+                  "category": item.category.replace("/", " › ") if not item.linked
+                  else os.path.basename(os.path.dirname(item.path)),
                   "added": age_text(item.mtime), "size": size_text(item.size),
                   "length": clock(sec * 1000) if sec and is_audio(item.path) else ""}
         for key, _, x, w, right in columns(opt.rect.width(), win.mode()):
@@ -560,6 +566,11 @@ class Row(QStyledItemDelegate):
                     p.setFont(ui_font(11, family=ICONS))
                     p.setPen(QColor(win.accent if active else "#e8c468"))
                     p.drawText(QRect(r.left(), r.top(), 16, ROW_H), Qt.AlignVCenter | Qt.AlignLeft, STAR)
+                    r.setLeft(r.left() + 19)
+                if item.fid in win.multi and not item.linked:
+                    p.setFont(ui_font(11, family=ICONS))
+                    p.setPen(dim())
+                    p.drawText(QRect(r.left(), r.top(), 16, ROW_H), Qt.AlignVCenter | Qt.AlignLeft, chr(0xE71B))
                     r.setLeft(r.left() + 19)
                 p.setFont(ui_font(14, QFont.Medium))
                 p.setPen(win.accent if active else QColor(TEXT))
@@ -593,10 +604,19 @@ class RailRow(QStyledItemDelegate):
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
         r = opt.rect.adjusted(0, 1, 0, -1)
-        if picked:
+        level = index.data(self.LEVEL) or 0
+        indent = 16 * max(0, level - 1)
+        if getattr(self.win, "drop_row", None) == index.row():
+            lit_row(p, r, self.win.accent, 12)
+            p.setPen(QPen(self.win.accent, 1.4, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(rounded_path(QRectF(r).adjusted(1, 1, -1, -1), 11))
+        elif picked:
             lit_row(p, r, self.win.accent, 12)
         elif hover:
             p.fillPath(rounded_path(r, 12), QColor(255, 255, 255, 16))
+        if level > 1:  # a thin guide shows which folder a subfolder sits in
+            p.fillRect(QRectF(r.left() + 46 + indent - 16 - 8, r.top() + 6, 1, r.height() - 12), QColor(255, 255, 255, 30))
         if top:
             p.setFont(ui_font(15, family=ICONS))
             p.setPen(self.win.accent if picked else soft())
@@ -608,7 +628,8 @@ class RailRow(QStyledItemDelegate):
             p.drawText(cr, Qt.AlignVCenter | Qt.AlignRight, str(count))
         p.setFont(ui_font(14 if top else 13, QFont.Medium if top else QFont.Normal))
         p.setPen((QColor(TEXT) if picked or top else soft()))
-        tr = QRect(r.left() + 42, r.top(), cr.left() - r.left() - 42 + (12 if count is not None else 44), r.height())
+        tr = QRect(r.left() + 42 + indent, r.top(), cr.left() - r.left() - 42 - indent + (12 if count is not None else 44),
+                   r.height())
         p.drawText(tr, Qt.AlignVCenter | Qt.AlignLeft,
                    p.fontMetrics().elidedText(index.data(Qt.DisplayRole), Qt.ElideRight, tr.width()))
         p.restore()
@@ -656,10 +677,12 @@ class ListenRow(QWidget):
     """One thing that is playing elsewhere, with a download button."""
     get = pyqtSignal(object)
     show_it = pyqtSignal(object)
+    pick = pyqtSignal(object)  # clicked the song itself: control it from the player bar
 
     def __init__(self):
         super().__init__()
         self.track, self.state, self.text, self.pm, self.color = None, "idle", "", None, QColor(ACCENT)
+        self.focused = False
         self.setFixedHeight(58)
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
@@ -672,9 +695,9 @@ class ListenRow(QWidget):
         elif not track.cover:
             self.pm = None
         self.track, self.state, self.text, self.color = track, state, text, color
-        tip = {"have": "Already in your library. Click to show it", "busy": "Downloading",
-               "failed": text + " Click to try again"}.get(state, "Download this")
-        self.setToolTip(f"{track.label}" + chr(10) + tip)
+        tip = {"have": "Already in your library: the tick shows it", "busy": "Downloading",
+               "failed": text + " The button tries again"}.get(state, "The button downloads it")
+        self.setToolTip(f"{track.label}" + chr(10) + f"Click to control {track.app} from the player" + chr(10) + tip)
         self.setAccessibleName(f"{track.label}: {tip}")
         self.update()
 
@@ -684,9 +707,17 @@ class ListenRow(QWidget):
     def leaveEvent(self, _):
         self.update()
 
+    def on_button(self, pos):
+        return pos.x() >= self.width() - 46
+
+    def mouseMoveEvent(self, e):
+        self.update()
+
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self.rect().contains(e.pos()) and self.track:
-            if self.state == "have":
+            if not self.on_button(e.pos()):
+                self.pick.emit(self.track)
+            elif self.state == "have":
                 self.show_it.emit(self.track)
             elif self.state != "busy":
                 self.get.emit(self.track)
@@ -697,9 +728,11 @@ class ListenRow(QWidget):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        if self.underMouse():
+        if self.focused:  # this is what the player bar is controlling
+            lit_row(p, QRectF(self.rect()).adjusted(0.5, 1.5, -0.5, -1.5), self.color, 13)
+        elif self.underMouse():
             p.fillPath(rounded_path(self.rect().adjusted(0, 1, 0, -1), 13), QColor(255, 255, 255, 16))
-        p.setOpacity(1.0 if t.playing else 0.6)
+        p.setOpacity(1.0 if t.playing or self.focused else 0.6)
         box = QRect(8, 8, 42, 42)
         if self.pm:
             p.drawPixmap(box, self.pm)

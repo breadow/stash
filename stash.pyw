@@ -1,5 +1,6 @@
 """Stash - quick-access library for songs, videos, sound effects and edit files."""
 import ctypes
+import html
 import json
 import math
 import random
@@ -51,7 +52,7 @@ from PyQt5.QtGui import QColor, QPalette, QDesktopServices, QIcon, QPainter, QPi
 from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
 from PyQt5.QtMultimediaWidgets import QVideoWidget
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
-from PyQt5.QtWidgets import (QApplication, QFrame, QSizePolicy, QDialog, QFileDialog, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout,
+from PyQt5.QtWidgets import (QApplication, QFrame, QScrollArea, QSizePolicy, QStackedWidget, QDialog, QFileDialog, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout,
                              QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu,
                              QMessageBox, QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget)
 
@@ -173,7 +174,7 @@ class Model(QAbstractListModel):
         return mime
 
     def supportedDragActions(self):
-        return Qt.CopyAction  # dragging out never moves the library file
+        return Qt.CopyAction | Qt.LinkAction  # dragging out never moves the library file
 
 
 class HotkeyFilter(QAbstractNativeEventFilter):
@@ -212,22 +213,56 @@ class UpdateCheck(QThread):
         self.done.emit(*updater.check())
 
 
+class NotesLoad(QThread):
+    done = pyqtSignal(list, str)
+
+    def run(self):
+        self.done.emit(*updater.release_notes())
+
+
 class SettingsDialog(QDialog):
     def __init__(self, win):
         super().__init__(win)
         self.win = win
         self.setWindowTitle("Settings")
         self.setFixedWidth(740)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(28, 22, 28, 22)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(28, 22, 28, 22)
+        outer.setSpacing(0)
+        top = QHBoxLayout()
+        self.head = QLabel("Settings", objectName="dialoghead")
+        top.addWidget(self.head)
+        top.addStretch()
+        self.tabs = []
+        for n, name in enumerate(("Settings", "Patch notes")):
+            b = QPushButton(name, objectName="tab")
+            b.setCheckable(True)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _, n=n: self.show_page(n))
+            top.addWidget(b)
+            self.tabs.append(b)
+        outer.addLayout(top)
+        outer.addSpacing(14)
+        self.pages = QStackedWidget()
+        outer.addWidget(self.pages, 1)
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
-        lay.addWidget(QLabel("Settings", objectName="dialoghead"))
-        lay.addSpacing(14)
+        self.pages.addWidget(page)
+        self.notes_loaded, self.notes_thread = False, None
 
         # -- Library
         card = self.card(lay, "Library")
         self.folder = self.row(card, "Library folder", str(L.ROOT))
         self.add_buttons(self.folder, ("Open", lambda: os.startfile(str(L.ROOT))), ("Change…", win.move_library))
+        self.line(card)
+        self.hidden_row = self.row(card, "Hidden from the sidebar", "")
+        self.show_all = QPushButton("Show all")
+        self.show_all.setCursor(Qt.PointingHandCursor)
+        self.show_all.clicked.connect(lambda: win.unhide())
+        self.hidden_row.controls.addWidget(self.show_all)
         self.line(card)
         self.linked = self.row(card, "Linked folders", "")
         self.add_buttons(self.linked, ("Link a folder…", lambda: (self.hide(), win.link_folder(), self.refresh())))
@@ -306,14 +341,97 @@ class SettingsDialog(QDialog):
         tip.setContentsMargins(0, 4, 0, 10)
         card.addWidget(tip)
 
-        lay.addSpacing(18)
+        lay.addStretch()
+
+        # -- Patch notes
+        notes = QWidget()
+        nl = QVBoxLayout(notes)
+        nl.setContentsMargins(0, 0, 0, 0)
+        nl.setSpacing(8)
+        self.notes_state = QLabel("", objectName="dim")
+        self.notes_state.setContentsMargins(4, 0, 0, 0)
+        nl.addWidget(self.notes_state)
+        scroll = QScrollArea(objectName="notes")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.notes_box = QWidget(objectName="notesbox")
+        self.notes_lay = QVBoxLayout(self.notes_box)
+        self.notes_lay.setContentsMargins(0, 0, 8, 0)
+        self.notes_lay.setSpacing(12)
+        self.notes_lay.addStretch()
+        scroll.setWidget(self.notes_box)
+        nl.addWidget(scroll, 1)
+        self.pages.addWidget(notes)
+
+        outer.addSpacing(18)
         done = QPushButton("Done", objectName="primary")
         done.setCursor(Qt.PointingHandCursor)
         done.setMinimumWidth(110)
         done.clicked.connect(self.accept)
-        lay.addWidget(done, 0, Qt.AlignRight)
+        outer.addWidget(done, 0, Qt.AlignRight)
         dark_titlebar(self)
+        self.show_page(0)
         self.refresh()
+
+    # -- tabs
+    def show_page(self, n):
+        self.pages.setCurrentIndex(n)
+        for i, b in enumerate(self.tabs):
+            b.setChecked(i == n)
+        self.head.setText(("Settings", "Patch notes")[n])
+        if n == 1 and not self.notes_loaded and not (self.notes_thread and self.notes_thread.isRunning()):
+            self.notes_state.setText("Loading the patch notes…")
+            self.notes_thread = NotesLoad(self)
+            self.notes_thread.done.connect(self.show_notes)
+            self.notes_thread.start()
+
+    def show_notes(self, releases, problem):
+        self.notes_loaded = bool(releases)
+        self.notes_state.setText(problem)
+        self.notes_state.setVisible(bool(problem))
+        while self.notes_lay.count() > 1:
+            w = self.notes_lay.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        have, staged = updater.parse(updater.current_version()), updater.staged_version()
+        for n, r in enumerate(releases):
+            box = Glass(16)
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(20, 16, 20, 16)
+            bl.setSpacing(8)
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            row.addWidget(QLabel(f"Stash {r['version']}", objectName="settitle"))
+            v = updater.parse(r["version"])
+            badge = ("You have this" if v == have else
+                     "Downloaded, installs soon" if staged and v == updater.parse(staged) else
+                     "New" if v > have else "")
+            if badge:
+                tag = QLabel(badge, objectName="key")
+                row.addWidget(tag)
+            row.addStretch()
+            try:
+                when = time.strftime("%d %b %Y", time.strptime(r["date"], "%Y-%m-%d")).lstrip("0")
+            except ValueError:
+                when = r["date"]
+            row.addWidget(QLabel(when, objectName="dim"))
+            bl.addLayout(row)
+            lines = []
+            for line in r["notes"].splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if line[:2] in ("- ", "* ", "• "):
+                    line = "•   " + line[2:].strip()
+                lines.append(line.replace("**", ""))
+            body = QLabel("".join(f'<div style="margin-bottom:6px">{html.escape(x)}</div>' for x in lines)
+                          or "Small fixes.", objectName="soft")
+            body.setWordWrap(True)
+            body.setTextFormat(Qt.RichText)
+            bl.addWidget(body)
+            self.notes_lay.insertWidget(n, box)
+        self.win.tint_labels(self)
 
     # -- building blocks
     def card(self, lay, title):
@@ -371,6 +489,10 @@ class SettingsDialog(QDialog):
         links = [f for f in self.win.lib.settings.get("linked_folders", [])]
         self.linked.sub.setText("\n".join(links) if links else
                                 "Show another folder (like your clips) here without moving anything into the library.")
+        hidden = self.win.hidden_list()
+        self.hidden_row.sub.setText(", ".join(self.win.hidden_name(e) for e in hidden) if hidden else
+                                    "Nothing. Right-click a type or folder on the left to hide it.")
+        self.show_all.setVisible(bool(hidden))
         self.autostart.set_quietly(autostart_on())
         self.pause_others.set_quietly(self.win.lib.settings.get("pause_others", True))
         accent = self.win.accent
@@ -431,6 +553,9 @@ class Window(QWidget):
         self.server, self.tray, self.settings_dialog, self.updating = None, None, None, None
         # the player bar can drive Spotify, a browser tab or any other player Windows knows about
         self.last_active, self.remote_key, self.remote_shown, self.local_peaks = "local", None, None, b""
+        self.remote_app = None  # an outside player picked from the sidebar: the bar sticks to it
+        self.remote_loop = None  # key of an outside song Stash keeps looping itself (for players that can't)
+        self.multi, self.drop_row = set(), None  # songs that sit in more than one folder; folder under a drag
         self.update_state = ("staged", updater.staged_version()) if updater.staged_version() else ("", "")
         if updater.is_dev_copy():
             self.update_state = ("dev", "This is your development copy, so it doesn't update itself. "
@@ -460,10 +585,18 @@ class Window(QWidget):
         self.scanner, self.rescan_again = None, False
         self.rescan()
         self.listener.start()
+        seen = lib.settings.get("last_version")
+        if seen != updater.current_version():
+            if seen and not updater.is_dev_copy():
+                QTimer.singleShot(2500, lambda: self.say(
+                    f"Updated to Stash {updater.current_version()}. See what's new in Settings → Patch notes.", 10000))
+            lib.settings["last_version"] = updater.current_version()
         self.quiet_timer = QTimer(self, interval=60_000)  # while an update waits: is now a good moment?
         self.quiet_timer.timeout.connect(self.update_if_idle)
         if self.update_state[0] == "staged":
             self.quiet_timer.start()
+        self.remote_loop_timer = QTimer(self, interval=250)
+        self.remote_loop_timer.timeout.connect(self.keep_looping)
         self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(lambda: self.check_updates(quiet=True))
         self.set_update_minutes(self.update_minutes(), save=False)
@@ -490,6 +623,10 @@ class Window(QWidget):
         self.rail.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.rail.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.rail.currentItemChanged.connect(self.on_rail)
+        self.rail.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.rail.customContextMenuRequested.connect(self.rail_menu)
+        self.rail.setAcceptDrops(True)
+        self.rail.viewport().setAcceptDrops(True)
         sl.addWidget(self.rail, 1)
         self.listen_title = QLabel("Listening now", objectName="soft")
         self.listen_title.setContentsMargins(10, 6, 0, 2)
@@ -500,6 +637,7 @@ class Window(QWidget):
             row.hide()
             row.get.connect(self.grab)
             row.show_it.connect(self.show_grabbed)
+            row.pick.connect(self.pick_remote)
             sl.addWidget(row)
         sl.addSpacing(4)
         self.settings_btn = SideButton(ui.GEAR, "Settings")
@@ -580,6 +718,7 @@ class Window(QWidget):
         self.list.installEventFilter(self)
         self.list.viewport().installEventFilter(self)
         self.search.installEventFilter(self)
+        self.rail.viewport().installEventFilter(self)  # drops onto folders (needs the list to exist first)
         self.scroller = QPropertyAnimation(self.list.verticalScrollBar(), b"value", self)
         self.scroller.setDuration(260)
         self.scroller.setEasingCurve(QEasingCurve.OutCubic)
@@ -745,6 +884,10 @@ class Window(QWidget):
 
     def on_scan(self, items):
         self.items = items
+        seen, self.multi = set(), set()
+        for i in items:
+            if not i.linked and i.links > 1:
+                (self.multi if i.fid in seen else seen).add(i.fid)
         want = {str(L.ROOT)} | {str(L.ROOT / k) for k in L.KINDS}
         want |= {str(L.ROOT / k / c) for k in L.KINDS for c in self.lib.categories(k)}
         want |= {f for f in self.lib.settings["linked_folders"] if os.path.isdir(f)}
@@ -1111,25 +1254,33 @@ class Window(QWidget):
             if key is not None and key == self.view_key:
                 self.rail.setCurrentItem(it)
 
-        add("Everything", ("all", None), len(self.items), ui.KIND_ICON["all"])
+        shown = [i for i in self.items if not self.is_hidden(i)]
+        add("Everything", ("all", None), len({i.fid for i in shown}), ui.KIND_ICON["all"])
         add("Recent", ("recent", None), None, ui.KIND_ICON["recent"])
-        add("Favourites", ("fav", None), sum(self.lib.is_fav(i.path) for i in self.items), ui.KIND_ICON["fav"])
+        add("Favourites", ("fav", None), sum(self.lib.is_fav(i.path) for i in shown), ui.KIND_ICON["fav"])
         for kind in L.KINDS:
-            mine = [i for i in self.items if i.kind == kind]
+            if self.hidden_key(("kind", kind)):
+                continue
+            mine = [i for i in shown if i.kind == kind]
             add("", None)
-            add(ui.KIND_NAME.get(kind, kind), ("kind", kind), len(mine), ui.KIND_ICON[kind])
-            counts = {c: 0 for c in self.lib.categories(kind)}
+            add(ui.KIND_NAME.get(kind, kind), ("kind", kind), len({i.fid for i in mine}), ui.KIND_ICON[kind])
+            counts = {c: set() for c in self.lib.categories(kind)}
             for i in mine:
                 if not i.linked:
-                    counts[i.category] = counts.get(i.category, 0) + 1
-            for c in sorted(counts, key=lambda c: (c == L.UNSORTED, c.lower())):
-                add(c, ("cat", (kind, c)), counts[c], "", 1)
+                    parts = i.category.split("/")
+                    for d in range(1, len(parts) + 1):  # a folder counts what's in its subfolders too
+                        counts.setdefault("/".join(parts[:d]), set()).add(i.fid)
+            for c in sorted(counts, key=lambda c: (c.split("/")[0] == L.UNSORTED, [p.lower() for p in c.split("/")])):
+                if not self.hidden_key(("cat", (kind, c))):
+                    add(c.split("/")[-1], ("cat", (kind, c)), len(counts[c]), "", 1 + c.count("/"))
         for folder in self.lib.settings["linked_folders"]:
+            if self.hidden_key(("link", folder)):
+                continue
             n = sum(i.linked and i.path.startswith(folder + os.sep) for i in self.items)
             add("", None)
             add(f"{Path(folder).name} folder", ("link", folder), n, ui.KIND_ICON["link"])
-        if not self.rail.currentItem():
-            self.view_key = ("kind", "Songs")
+        if not self.rail.currentItem():  # what was open got hidden or deleted
+            self.view_key = ("all", None) if self.hidden_key(("kind", "Songs")) else ("kind", "Songs")
             self.rail.setCurrentRow(next(n for n in range(self.rail.count())
                                                 if self.rail.item(n).data(RailRow.KEY) == self.view_key))
         self.rail.verticalScrollBar().setValue(scroll)
@@ -1138,7 +1289,8 @@ class Window(QWidget):
     def view_name(self):
         how, what = self.view_key
         return {"all": "Everything", "recent": "Recent", "fav": "Favourites"}.get(how) or (
-            ui.KIND_NAME.get(what, what) if how == "kind" else what[1] if how == "cat" else f"{Path(what).name} folder")
+            ui.KIND_NAME.get(what, what) if how == "kind" else what[1].split("/")[-1] if how == "cat"
+            else f"{Path(what).name} folder")
 
     def on_rail(self, item, _=None):
         if item and item.data(Qt.UserRole):
@@ -1152,7 +1304,8 @@ class Window(QWidget):
         if how == "kind":
             return i.kind == what
         if how == "cat":
-            return (i.kind, i.category) == tuple(what) and not i.linked
+            kind, cat = what
+            return i.kind == kind and not i.linked and (i.category == cat or i.category.startswith(cat + "/"))
         if how == "link":
             return i.linked and i.path.startswith(what + os.sep)
         return True
@@ -1163,13 +1316,20 @@ class Window(QWidget):
         words = [] if self.is_url() else self.search.text().lower().split()
         rows = []
         for i in self.items:
-            if not self.in_view(i):
+            if not self.in_view(i) or self.is_hidden(i):
                 continue
             m = self.meta.get(i.fid)
             hay = (f"{i.title} {i.name} {i.kind} {i.category} {m.get('artist', '')} {m.get('title', '')} "
                    f"{m.get('album', '')} {m.get('genre', '')}").lower()
             if all(w in hay for w in words):
                 rows.append(i)
+        # a song kept in two folders shows once (in a folder view, the copy that's right there)
+        here = self.view_key[1][1] if self.view_key[0] == "cat" else None
+        pick = {}
+        for i in rows:
+            if i.fid not in pick or (i.category == here and pick[i.fid].category != here):
+                pick[i.fid] = i
+        rows = [i for i in rows if pick[i.fid] is i]
         if words:  # name matches first, then newest
             rows.sort(key=lambda i: not all(w in f"{i.title} {self.artist(i)}".lower() for w in words))
         if self.view_key[0] == "recent":
@@ -1338,7 +1498,61 @@ class Window(QWidget):
             else:
                 self.step(1)
 
+    SMTC_REPEAT = {"off": 0, "one": 1, "all": 2}
+
+    def remote_repeat(self, r):
+        """Loop shown for an outside player: what we last asked for (players are slow to report it),
+        Stash's own song loop, or what the player says it's set to."""
+        hold = getattr(self, "repeat_hold", None)
+        if hold and hold[0] == r.app_id and time.time() - hold[2] < 6:
+            return hold[1]
+        if self.remote_loop == r.key or (r.can_repeat and r.repeat == 1):
+            return "one"
+        return "all" if r.can_repeat and r.repeat == 2 else "off"
+
     def cycle_repeat(self, *_):
+        r = self.remote() if self.heard else None
+        if r:
+            now = self.remote_repeat(r)
+            if r.can_repeat:  # off -> loop the playlist -> loop this song -> off
+                mode = {"off": "all", "all": "one", "one": "off"}[now]
+            else:  # nothing to loop but the song itself
+                mode = "off" if now != "off" else "one"
+            if mode == "one" and not (r.can_repeat or r.can_seek):
+                return self.say(f"{r.app} doesn't let other apps loop or rewind it.", 3500)
+            if r.can_repeat:
+                self.listener.send(r.app_id, "repeat", self.SMTC_REPEAT[mode])
+                r.repeat = self.SMTC_REPEAT[mode]
+                self.repeat_hold = (r.app_id, mode, time.time())
+                QTimer.singleShot(2500, lambda a=r.app_id, m=mode: self.check_repeat(a, m, retry=True))
+            # Players don't always do as asked (Spotify sometimes says yes and ignores it), so for one song
+            # Stash also rewinds it itself just before the end.
+            self.remote_loop = r.key if mode == "one" and r.can_seek else None
+            self.listener.listen_always = bool(self.remote_loop)
+            self.remote_loop_timer.start() if self.remote_loop else self.remote_loop_timer.stop()
+            self.say({"off": f"{r.app}: loop off", "all": f"{r.app}: looping the playlist",
+                      "one": f"Looping {r.title}"}[mode], 2500)
+            return self.show_switches()
+
+    def check_repeat(self, app_id, mode, retry):
+        """Did the player really switch its loop? Ask once more if not, then say so."""
+        t = next((t for t in self.heard if t.app_id == app_id), None)
+        if not t or not t.can_repeat or t.repeat == self.SMTC_REPEAT[mode]:
+            return
+        hold = getattr(self, "repeat_hold", None)
+        if not hold or hold[1] != mode:
+            return  # changed again since
+        if retry:
+            self.listener.send(app_id, "repeat", self.SMTC_REPEAT[mode])
+            self.repeat_hold = (app_id, mode, time.time())
+            QTimer.singleShot(2500, lambda: self.check_repeat(app_id, mode, retry=False))
+        elif mode == "all":
+            self.repeat_hold = None
+            self.show_switches()
+            self.say(f"{t.app} didn't switch on playlist loop. Turn it on in {t.app} itself.", 5000)
+        else:
+            self.repeat_hold = None  # loop one still works: Stash rewinds the song itself
+            self.show_switches()
         self.repeat = {"off": "all", "all": "one", "one": "off"}[self.repeat]
         self.lib.settings["repeat"] = self.repeat
         self.show_switches()
@@ -1346,10 +1560,12 @@ class Window(QWidget):
                   "one": "Looping this song"}[self.repeat], 2500)
 
     def show_switches(self):
-        self.loopbtn.glyph = ui.REPEAT_ONE if self.repeat == "one" else ui.REPEAT_ALL
-        self.loopbtn.lit = self.accent if self.repeat != "off" else None
-        tip = {"off": "Loop: off", "all": "Loop: the list", "one": "Loop: this song"}[self.repeat]
-        self.loopbtn.setToolTip(tip + "  (click to change)")
+        r = self.remote() if self.heard else None
+        mode = self.remote_repeat(r) if r else self.repeat
+        self.loopbtn.glyph = ui.REPEAT_ONE if mode == "one" else ui.REPEAT_ALL
+        self.loopbtn.lit = self.accent if mode != "off" else None
+        tip = {"off": "Loop: off", "all": "Loop: the list", "one": "Loop: this song"}[mode]
+        self.loopbtn.setToolTip((f"{r.app} · " if r else "") + tip + "  (click to change)")
         plain = FX.is_plain(self.fx)
         self.fxbtn.lit = None if plain else self.accent
         self.fxbtn.setToolTip("Sound effects" if plain else f"Sound: {FX.name_of(self.fx)}")
@@ -1443,7 +1659,7 @@ class Window(QWidget):
         self.wake()  # it stops itself once everything has settled
         self.list.viewport().update()
         if on:
-            self.last_active = "local"
+            self.last_active, self.remote_app = "local", None
             if self.lib.settings.get("pause_others", True):
                 for t in self.heard:
                     if t.playing:
@@ -1517,6 +1733,10 @@ class Window(QWidget):
         """The outside player the bar is showing, or None while it's Stash's own song."""
         if self.playing() or self.wanted or self.seek_after:
             return None
+        if self.remote_app:
+            picked = [t for t in self.heard if t.app_id == self.remote_app]
+            if picked:
+                return next((t for t in picked if t.playing), picked[0])
         live = next((t for t in self.heard if t.playing), None)
         if live:
             return live
@@ -1524,7 +1744,39 @@ class Window(QWidget):
             return next((t for t in self.heard if t.key == self.remote_key), self.heard[0])
         return None
 
+    def keep_looping(self):
+        """Stand-in loop for players that can't loop on request: rewind just before the end."""
+        t = next((t for t in self.heard if t.key == self.remote_loop), None)
+        app, end, rescued = getattr(self, "loop_seen", (None, 0.0, 0.0))
+        if not t:
+            # The player got to the next song first (Stash was busy for a moment): go back once.
+            if app and abs(time.time() - end) < 5 and time.time() - rescued > 6 and any(
+                    x.app_id == app and x.playing for x in self.heard):
+                self.listener.send(app, "previous")
+                self.loop_seen = (app, end, time.time())
+                return
+            if time.time() - rescued < 6:
+                return  # give "previous" a moment to bring it back
+            # a different song is on now: the loop was for that one only
+            self.remote_loop, self.loop_seen = None, (None, 0.0, 0.0)
+            self.listener.listen_always = False
+            self.remote_loop_timer.stop()
+            return self.show_switches()
+        if t.playing and t.duration:
+            self.loop_seen = (t.app_id, time.time() + t.duration - t.now(), rescued)
+        if t.playing and t.duration > 5 and t.now() >= t.duration - 1.0:
+            self.listener.send(t.app_id, "seek", 0)
+            t.position, t.updated = 0.0, time.time()
+            self.seek_hold = (t.key, 0.0, t.updated)
+
     def refresh_bar(self):
+        self.show_switches()
+        for row in self.listen_rows:  # keep the highlight on whatever the bar is controlling
+            focus = self.remote() if self.heard else None
+            now = bool(row.track and focus and focus.key == row.track.key)
+            if now != row.focused:
+                row.focused = now
+                row.update()
         r = self.remote()
         if r:
             self.remote_key, self.last_active = r.key, "remote"  # stays the target until Stash plays something
@@ -1554,6 +1806,15 @@ class Window(QWidget):
             self.playbtn.glyph = ui.PAUSE if self.playing() else ui.PLAY
             self.playbtn.update()
             self.wake()
+
+    def pick_remote(self, t):
+        """A song in the sidebar was clicked: the player bar controls that app from now on."""
+        if self.playing():
+            self.player.pause()  # Stash's own song makes way
+        self.remote_app, self.remote_key, self.last_active = t.app_id, t.key, "remote"
+        self.refresh_bar()
+        self.show_heard()
+        self.say(f"Player now controls {t.app}", 2000)
 
     def show_remote(self, t):
         self.remote_shown = (t.key, len(t.cover))
@@ -1594,6 +1855,8 @@ class Window(QWidget):
                     state = "idle"
                 if state == "idle" and self.owned(t):
                     state = "have"
+                focus = self.remote() if self.heard else None
+                row.focused = bool(focus and focus.key == t.key)
                 row.set(t, state, text, self.accent)
 
     def owned(self, t):
@@ -1691,7 +1954,7 @@ class Window(QWidget):
         kind = "Videos" if self.as_video.isChecked() else "Songs"
         self.getcat.clear()
         self.getcat.addItem("Auto" if kind == "Songs" else L.UNSORTED)
-        self.getcat.addItems([c for c in self.lib.categories(kind) if c != L.UNSORTED])
+        self.getcat.addItems([c.replace("/", " › ") for c in self.lib.categories(kind) if c != L.UNSORTED])
 
     def run_job(self, job):
         job.progress.connect(lambda t: self.say(t, 0))
@@ -1704,7 +1967,7 @@ class Window(QWidget):
             return
         cat = self.getcat.currentText().strip()
         try:
-            cat = None if cat in ("", "Auto") else L.clean(cat)
+            cat = None if cat in ("", "Auto") else L.clean_path(cat.replace(" › ", "/"))
         except ValueError as e:
             return self.say(str(e))
         url = self.search.text().strip()
@@ -1783,7 +2046,7 @@ class Window(QWidget):
 
     def move_to(self, rows, kind, category=None):
         if category is None:
-            category, ok = QInputDialog.getText(self, "New category", f"Name for the new {kind} category")
+            category, ok = QInputDialog.getText(self, "New folder", f"Name for the new folder in {kind}")
             if not ok or not category.strip():
                 return
         linked = [(i.path, kind, category) for i in rows if i.linked]
@@ -1804,6 +2067,11 @@ class Window(QWidget):
             folder = Path(linked[0].path).parent
             text += f"\n\n{'They are' if len(linked) > 1 else 'It is'} your original file{'s' if len(linked) > 1 else ''}" \
                     f" in {folder}" + (" and other folders" if len({Path(i.path).parent for i in linked}) > 1 else "") + "."
+        picked = {i.path for i in rows}
+        also = sorted({f"{j.kind} › {j.category.replace('/', ' › ')}" for i in rows for j in self.items
+                       if j.fid == i.fid and j.path not in picked and not j.linked})
+        if also:
+            text += f"\n\nIt's also in {', '.join(also[:3])}, and stays there."
         old = [p for i in rows if i.links > 1 and os.path.exists(i.path) for p in self.lib.same_file(i.path)]
         if old:
             text += "\n\nWarning: an After Effects project or other file uses " \
@@ -1847,14 +2115,278 @@ class Window(QWidget):
         for kind in [first] + [k for k in (["Songs", "SFX"] if audio else L.KINDS) if k != first]:
             ks = sub.addMenu(kind)
             for c in self.lib.categories(kind):
-                ks.addAction(c.replace("&", "&&"), lambda k=kind, c=c: self.move_to(rows, k, c))
+                label = "      " * c.count("/") + c.split("/")[-1]
+                ks.addAction(label.replace("&", "&&"), lambda k=kind, c=c: self.move_to(rows, k, c))
             ks.addSeparator()
-            ks.addAction("New category…", lambda k=kind: self.move_to(rows, k))
+            ks.addAction("New folder…", lambda k=kind: self.move_to(rows, k))
+        if not linked:
+            also = m.addMenu("Also put in (link)")
+            for kind in [first] + [k for k in (["Songs", "SFX"] if audio else L.KINDS) if k != first]:
+                ks = also.addMenu(kind)
+                for c in self.lib.categories(kind):
+                    label = "      " * c.count("/") + c.split("/")[-1]
+                    ks.addAction(label.replace("&", "&&"), lambda k=kind, c=c: self.link_to(rows, k, c))
         m.addAction("Rename\tF2", self.rename).setEnabled(len(rows) == 1)
         if is_audio(rows[0].path) and len(rows) == 1:
             m.addAction("Find song info…", self.find_info)
         m.addAction("Delete (Recycle Bin)\tDel", self.recycle)
         m.exec_(self.list.viewport().mapToGlobal(pos))
+
+    def link_to(self, rows, kind, category):
+        n, copied, problem = 0, 0, ""
+        for i in rows:
+            try:
+                _, hard = self.lib.link(i.path, kind, category)
+                n += 1
+                copied += not hard
+            except Exception as e:
+                problem = str(e)
+        where = category.split("/")[-1]
+        if n:
+            self.say(f"{n} song{'s' if n > 1 else ''} now also in {where}"
+                     + (f" ({copied} copied, as they were on another drive)" if copied else
+                        ". Same file in both places, so it takes no extra space") + (f". Problem: {problem}" if problem else ""),
+                     8000)
+        elif problem:
+            self.say("Couldn't link: " + problem)
+        self.rescan()
+
+    # ---- folders in the sidebar ------------------------------------------------
+    def rail_menu(self, pos):
+        it = self.rail.itemAt(pos)
+        key = it.data(RailRow.KEY) if it else None
+        how, what = key if key else ("", None)
+        m = QMenu(self)
+        if how == "cat":
+            kind, cat = what
+            name = cat.split("/")[-1].replace("&", "&&")
+            m.addAction(f"New folder inside {name}…", lambda: self.new_folder(kind, cat))
+            if cat != L.UNSORTED:
+                m.addAction("Rename…", lambda: self.rename_folder(kind, cat))
+            m.addAction("Show in Explorer", lambda: os.startfile(str(self.lib.folder(kind, cat))))
+            m.addAction("Hide from sidebar", lambda: self.hide(key))
+            if cat != L.UNSORTED:
+                m.addSeparator()
+                m.addAction("Delete folder…", lambda: self.delete_folder(kind, cat))
+        elif how == "kind":
+            m.addAction(f"New folder in {ui.KIND_NAME.get(what, what)}…", lambda: self.new_folder(what, ""))
+            m.addAction("Show in Explorer", lambda: os.startfile(str(L.ROOT / what)))
+            m.addAction("Hide from sidebar", lambda: self.hide(key))
+        elif how == "link":
+            m.addAction("Show in Explorer", lambda: os.startfile(what))
+            m.addAction("Hide from sidebar", lambda: self.hide(key))
+        else:
+            m.addAction("New folder in Songs…", lambda: self.new_folder("Songs", ""))
+        self.add_unhide_menu(m)
+        m.exec_(self.rail.viewport().mapToGlobal(pos))
+
+    # ---- hiding things from the sidebar ---------------------------------------
+    @staticmethod
+    def hide_id(key):
+        how, what = key
+        return f"cat:{what[0]}:{what[1]}" if how == "cat" else f"{how}:{what}"
+
+    def hidden_list(self):
+        return self.lib.settings.setdefault("hidden", [])
+
+    def hidden_key(self, key):
+        """Hidden itself, or inside something hidden (a subfolder of a hidden folder or type)."""
+        hidden = self.hidden_list()
+        if not hidden:
+            return False
+        how, what = key
+        if how == "kind":
+            return f"kind:{what}" in hidden
+        if how == "cat":
+            kind, cat = what
+            parts = cat.split("/")
+            return f"kind:{kind}" in hidden or any(f"cat:{kind}:{'/'.join(parts[:d])}" in hidden
+                                                   for d in range(1, len(parts) + 1))
+        return self.hide_id(key) in hidden
+
+    def is_hidden(self, i):
+        if not self.hidden_list():
+            return False
+        if i.linked:
+            return any(i.path.startswith(f + os.sep) for f in self.lib.settings["linked_folders"]
+                       if self.hidden_key(("link", f)))
+        return self.hidden_key(("cat", (i.kind, i.category)))
+
+    def hidden_name(self, entry):
+        how, _, rest = entry.partition(":")
+        if how == "kind":
+            return ui.KIND_NAME.get(rest, rest)
+        if how == "cat":
+            kind, _, cat = rest.partition(":")
+            return f"{ui.KIND_NAME.get(kind, kind)} › {cat.replace('/', ' › ')}"
+        return f"{Path(rest).name} folder"
+
+    def hide(self, key):
+        entry = self.hide_id(key)
+        if entry not in self.hidden_list():
+            self.hidden_list().append(entry)
+            self.lib.save_settings()
+        self.fill_rail()
+        self.refilter()
+        self.say(f"Hid {self.hidden_name(entry)}. Right-click the sidebar to show it again.", 5000)
+        if self.settings_dialog:
+            self.settings_dialog.refresh()
+
+    def unhide(self, entry=None):
+        hidden = self.hidden_list()
+        back = [e for e in ([entry] if entry else list(hidden)) if e in hidden]
+        for e in back:
+            hidden.remove(e)
+        self.lib.save_settings()
+        if any(e.startswith("link:") for e in back):
+            self.rescan()  # hidden outside folders weren't being read
+        self.fill_rail()
+        self.refilter()
+        if self.settings_dialog:
+            self.settings_dialog.refresh()
+
+    def add_unhide_menu(self, m):
+        hidden = self.hidden_list()
+        if not hidden:
+            return
+        m.addSeparator()
+        sub = m.addMenu(f"Show hidden ({len(hidden)})")
+        for e in hidden:
+            sub.addAction(self.hidden_name(e).replace("&", "&&"), lambda e=e: self.unhide(e))
+        if len(hidden) > 1:
+            sub.addSeparator()
+            sub.addAction("Show everything", self.unhide)
+
+    def in_folder(self, kind, cat):
+        return [i.path for i in self.items if i.kind == kind and not i.linked
+                and (i.category == cat or i.category.startswith(cat + "/"))]
+
+    def new_folder(self, kind, parent):
+        where = parent.split("/")[-1] if parent else ui.KIND_NAME.get(kind, kind)
+        name, ok = QInputDialog.getText(self, "New folder", f"Name for the new folder in {where}")
+        if not ok or not name.strip():
+            return
+        try:
+            cat = L.clean_path(f"{parent}/{name}" if parent else name)
+        except ValueError as e:
+            return self.say(str(e))
+        self.lib.folder(kind, cat).mkdir(parents=True, exist_ok=True)
+        self.view_key = ("cat", (kind, cat))
+        self.rescan()
+        self.say("Folder made. Drag songs onto it to move them there, or hold Ctrl as you drop to keep them in both places.",
+                 9000)
+
+    def rename_folder(self, kind, cat):
+        name, ok = QInputDialog.getText(self, "Rename folder", "New name", text=cat.split("/")[-1])
+        if not ok or not name.strip():
+            return
+
+        def go():
+            self.release_watch(self.lib.folder(kind, cat))
+            new = self.lib.rename_folder(kind, cat, name)
+            how, what = self.view_key
+            if how == "cat" and what[0] == kind and (what[1] == cat or what[1].startswith(cat + "/")):
+                self.view_key = ("cat", (kind, new + what[1][len(cat):]))
+        self.attempt(go, self.in_folder(kind, cat))
+
+    def delete_folder(self, kind, cat):
+        inside = self.in_folder(kind, cat)
+        n = len({i.fid for i in self.items if i.path in inside})
+        name = cat.split("/")[-1]
+        text = f"Delete the folder “{name}”" + (f" and the {n} file{'s' if n != 1 else ''} in it" if n else "") \
+            + "? It goes to the Recycle Bin."
+        elsewhere = {i.fid for i in self.items if i.path in inside} & \
+            {i.fid for i in self.items if i.path not in inside and not i.linked}
+        if elsewhere:
+            text += f"\n\n{len(elsewhere)} of them {'is' if len(elsewhere) == 1 else 'are'} also in other folders and stay there."
+        box = QMessageBox(QMessageBox.Question, "Stash", text, QMessageBox.Yes | QMessageBox.No, self)
+        box.setDefaultButton(QMessageBox.No if n else QMessageBox.Yes)
+        if box.exec_() != QMessageBox.Yes:
+            return
+        folder = self.lib.folder(kind, cat)
+
+        def go():
+            self.release_watch(folder)
+            if not QFile(str(folder)).moveToTrash():
+                raise PermissionError("Windows wouldn't recycle that folder. Another program may have a file in it open.")
+            how, what = self.view_key
+            if how == "cat" and what[0] == kind and (what[1] == cat or what[1].startswith(cat + "/")):
+                parent = cat.rsplit("/", 1)[0] if "/" in cat else None
+                self.view_key = ("cat", (kind, parent)) if parent else ("kind", kind)
+            self.say(f"Sent “{name}” to the Recycle Bin.")
+        self.attempt(go, inside)
+
+    def release_watch(self, folder):
+        """Windows won't rename or delete a folder that is being watched for changes. The rescan watches it again."""
+        mine = [d for d in self.watcher.directories() if Path(d) == folder or folder in Path(d).parents]
+        if mine:
+            self.watcher.removePaths(mine)
+
+    def set_drop_row(self, row):
+        if row != self.drop_row:
+            self.drop_row = row
+            self.rail.viewport().update()
+
+    def rail_drag(self, e):
+        """Songs dragged onto a folder move there; with Ctrl held they stay where they are as well (linked)."""
+        t = e.type()
+        if t == QEvent.DragLeave:
+            self.set_drop_row(None)
+            return True
+        inside = e.source() is self.list
+        if not inside and not e.mimeData().hasUrls():
+            return False
+        it = self.rail.itemAt(e.pos())
+        key = it.data(RailRow.KEY) if it else None
+        target = None
+        if key and key[0] == "kind":
+            target = (key[1], L.UNSORTED)
+        elif key and key[0] == "cat":
+            target = tuple(key[1])
+        link = bool(e.keyboardModifiers() & Qt.ControlModifier)
+        if t == QEvent.DragEnter:
+            e.accept()
+            return True
+        if t == QEvent.DragMove:
+            if not target:
+                self.set_drop_row(None)
+                e.ignore()
+                return True
+            e.setDropAction(Qt.LinkAction if link else Qt.CopyAction)
+            e.accept()
+            row = self.rail.row(it)
+            if row != self.drop_row or link != getattr(self, "drop_link", None):
+                self.drop_link = link
+                name = target[1].split("/")[-1] if key[0] == "cat" else ui.KIND_NAME.get(target[0], target[0])
+                verb = "Keep in both: also put" if link else ("Move" if inside else "Add")
+                self.say(f"{verb} {'them' if inside and len(self.selected()) > 1 else 'it'} into {name}"
+                         + ("" if link else "   ·   hold Ctrl to keep it in both places"), 2500)
+            self.set_drop_row(row)
+            return True
+        # drop
+        self.set_drop_row(None)
+        if not target:
+            e.ignore()
+            return True
+        e.setDropAction(Qt.LinkAction if link else Qt.CopyAction)
+        e.accept()
+        kind, cat = target
+        if inside:
+            rows = self.selected()
+            QTimer.singleShot(0, lambda: self.link_to(rows, kind, cat) if link else self.move_to(rows, kind, cat))
+        else:
+            files = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile() and os.path.isfile(u.toLocalFile())]
+            if link:
+                QTimer.singleShot(0, lambda: self.link_files(files, kind, cat))
+            else:
+                self.add_files([(f, kind, cat) for f in files])
+        return True
+
+    def link_files(self, files, kind, cat):
+        class Dummy:  # link_to only needs .path
+            def __init__(self, path):
+                self.path = path
+        self.link_to([Dummy(f) for f in files], kind, cat)
 
     def link_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Show another folder in Stash (files stay where they are)")
@@ -1876,6 +2408,8 @@ class Window(QWidget):
             self.header.update()
         if obj is self.list.viewport():
             return self.list_mouse(e)
+        if obj is self.rail.viewport() and e.type() in (QEvent.DragEnter, QEvent.DragMove, QEvent.DragLeave, QEvent.Drop):
+            return self.rail_drag(e)
         if obj is self.search and e.type() in (QEvent.FocusIn, QEvent.FocusOut):
             self.ring.setBlurRadius(38 if e.type() == QEvent.FocusIn else 0)
         if e.type() != QEvent.KeyPress:

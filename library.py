@@ -79,6 +79,14 @@ def clean(name):
     return name
 
 
+def clean_path(category):
+    """A folder path inside a kind, like "Gym/Warm-up", made safe part by part."""
+    parts = [clean(p) for p in re.split(r"[\\/]+", category) if p.strip(" .")]
+    if not parts:
+        raise ValueError("That name can't be used for a folder.")
+    return "/".join(parts)
+
+
 @dataclass
 class Item:
     path: str
@@ -144,16 +152,24 @@ class Library:
             self.favs.add(self.key(new))
             _save("favourites.json", sorted(self.favs))
 
+    @staticmethod
+    def folder(kind, category):
+        return ROOT / kind / Path(*category.split("/"))
+
     def categories(self, kind):
-        try:
-            return sorted((e.name for e in os.scandir(ROOT / kind) if e.is_dir()), key=str.lower)
-        except OSError:
-            return []
+        """Every folder inside a kind, subfolders too, as paths like "Gym/Warm-up"."""
+        base, out = ROOT / kind, []
+        for folder, dirs, _ in os.walk(base):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            rel = Path(folder).relative_to(base)
+            if rel.parts:
+                out.append(rel.as_posix())
+        return sorted(out, key=lambda c: [p.lower() for p in c.split("/")])
 
     def scan(self):
         items, seen = [], set()
 
-        def add(path, kind, category, linked=False):
+        def add(path, kind, category, linked=False, dedupe=True):
             name = os.path.basename(path)
             if name.lower() in IGNORED or name.startswith((".", "~")):
                 return
@@ -161,8 +177,10 @@ class Library:
                 st = os.stat(path)
             except OSError:
                 return
-            if st.st_nlink > 1:  # the same file kept at an old path for AE projects
-                if (st.st_dev, st.st_ino) in seen:
+            if st.st_nlink > 1:
+                # A song linked into several folders shows in each of them. Loose old names in the root
+                # (kept alive for After Effects projects) and outside folders still show only once.
+                if dedupe and (st.st_dev, st.st_ino) in seen:
                     return
                 seen.add((st.st_dev, st.st_ino))
             items.append(Item(path, kind, category, st.st_mtime, st.st_size, linked,
@@ -173,11 +191,14 @@ class Library:
             for folder, _, files in os.walk(base):
                 rel = Path(folder).relative_to(base).parts
                 for f in files:
-                    add(os.path.join(folder, f), kind, rel[0] if rel else UNSORTED)
+                    add(os.path.join(folder, f), kind, "/".join(rel) if rel else UNSORTED, dedupe=False)
         for entry in os.scandir(ROOT):  # loose files, e.g. from running ytmp3.py directly
             if entry.is_file() and not entry.name.lower().endswith((".py", ".bat", ".lnk")):
                 add(entry.path, kind_for(entry.path), UNSORTED)
+        hidden = set(self.settings.get("hidden", []))
         for base in self.settings["linked_folders"]:
+            if f"link:{base}" in hidden:
+                continue
             for folder, _, files in os.walk(base):
                 rel = Path(folder).relative_to(base).parts
                 for f in files:
@@ -204,7 +225,7 @@ class Library:
                 and (os.stat(e.path).st_dev, os.stat(e.path).st_ino) == (me.st_dev, me.st_ino)]
 
     def move(self, path, kind, category):
-        folder = ROOT / kind / clean(category)
+        folder = self.folder(kind, clean_path(category))
         if Path(path).parent == folder:
             return path
         target = self.free_path(folder, os.path.basename(path))
@@ -226,8 +247,40 @@ class Library:
     def add_copy(self, path, kind=None, category=None):
         kind = kind or kind_for(path)
         category = category or (guess_genre(os.path.basename(path)) if kind == "Songs" else UNSORTED)
-        target = self.free_path(ROOT / kind / clean(category), os.path.basename(path))
+        target = self.free_path(self.folder(kind, clean_path(category)), os.path.basename(path))
         shutil.copy2(path, target)
         now = time.time()
         os.utime(target, (now, now))  # show up under Recent
         return str(target)
+
+    def link(self, path, kind, category):
+        """Put the same file in another folder too: a hard link, so it takes no extra space and both stay in sync.
+        Falls back to a copy when the file is on another drive. Returns (new path, linked?)."""
+        folder = self.folder(kind, clean_path(category))
+        folder.mkdir(parents=True, exist_ok=True)
+        me = os.stat(path)
+        for e in os.scandir(folder):  # already there
+            if e.is_file() and (os.stat(e.path).st_dev, os.stat(e.path).st_ino) == (me.st_dev, me.st_ino):
+                return e.path, True
+        target = self.free_path(folder, os.path.basename(path))
+        try:
+            os.link(path, target)
+            return str(target), True
+        except OSError:
+            shutil.copy2(path, target)
+            return str(target), False
+
+    def rename_folder(self, kind, category, name):
+        old = self.folder(kind, category)
+        new = old.with_name(clean(name))
+        if new == old:
+            return category
+        if new.exists() and new.name.lower() != old.name.lower():
+            raise FileExistsError("There's already a folder with that name there.")
+        old.rename(new)
+        before, after = f"{kind}/{category}/", f"{kind}/{new.relative_to(ROOT / kind).as_posix()}/"
+        moved = {f for f in self.favs if f.startswith(before)}
+        if moved:
+            self.favs = (self.favs - moved) | {after + f[len(before):] for f in moved}
+            _save("favourites.json", sorted(self.favs))
+        return new.relative_to(ROOT / kind).as_posix()
