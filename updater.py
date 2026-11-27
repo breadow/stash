@@ -155,6 +155,7 @@ def release_notes():
     try:
         data = json.loads(_get(f"https://api.github.com/repos/{REPO}/releases?per_page=20"))
         out = [{"version": r["tag_name"].lstrip("vV"), "date": (r.get("published_at") or "")[:10],
+                "published": r.get("published_at") or "",  # exact UTC time, e.g. 2026-11-27T14:32:05Z
                 "notes": (r.get("body") or "").strip()} for r in data if not r.get("draft")]
         DATA.mkdir(parents=True, exist_ok=True)
         NOTES.write_text(json.dumps(out), "utf-8")

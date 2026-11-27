@@ -98,13 +98,20 @@ class Item:
     fid: str = ""
     links: int = 1
 
+    # name and title are read for every row on every paint and every search: worked out once per path
     @property
     def name(self):
-        return os.path.splitext(os.path.basename(self.path))[0]
+        got = self.__dict__.get("_names")
+        if got is None or got[0] != self.path:
+            name = os.path.splitext(os.path.basename(self.path))[0]
+            got = self.__dict__["_names"] = (self.path, name,
+                                             " ".join(name.replace("_KLICKAUD", "").replace("_", " ").split()))
+        return got[1]
 
     @property
     def title(self):
-        return " ".join(self.name.replace("_KLICKAUD", "").replace("_", " ").split())
+        self.name
+        return self.__dict__["_names"][2]
 
 
 def _load(name, default):
@@ -132,12 +139,22 @@ class Library:
     def save_settings(self):
         _save("settings.json", self.settings)
 
+    _keys = {}
+
     @staticmethod
     def key(path):
-        try:
-            return Path(path).relative_to(ROOT).as_posix()
-        except ValueError:
-            return str(path)
+        # asked for by every list row on every paint (is it a favourite?): remember the answer
+        k = (ROOT, str(path))
+        got = Library._keys.get(k)
+        if got is None:
+            try:
+                got = Path(path).relative_to(ROOT).as_posix()
+            except ValueError:
+                got = str(path)
+            if len(Library._keys) > 50000:
+                Library._keys.clear()
+            Library._keys[k] = got
+        return got
 
     def is_fav(self, path):
         return self.key(path) in self.favs

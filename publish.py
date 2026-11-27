@@ -39,6 +39,19 @@ def main():
         sys.exit("Install the GitHub CLI first:  winget install GitHub.cli   then:  gh auth login")
     how = sys.argv[1] if len(sys.argv) > 1 else "patch"
     notes = sys.argv[2] if len(sys.argv) > 2 else ""
+
+    # privacy first, before anything is changed, built, committed or uploaded
+    email = run("git", "config", "user.email", capture=True)
+    if not email.endswith("@users.noreply.github.com"):
+        sys.exit("Stopped: git would put your real email address in the public history.\n"
+                 "Use GitHub's private address instead (github.com/settings/emails, \"Keep my email private\"):\n"
+                 "  git config user.email <id>+<name>@users.noreply.github.com")
+    ship = make_share.shipped()
+    missing = [s for s in ship if not (HERE / s).is_file()]
+    if missing:
+        sys.exit("Stopped: missing files: " + ", ".join(missing))
+    make_share.check_private(ship, notes)
+
     repo = json.loads(run("gh", "repo", "view", "--json", "nameWithOwner", capture=True))["nameWithOwner"]
 
     # point the updater at this repo
@@ -55,14 +68,18 @@ def main():
         f.unlink()
     app_zip = DIST / "stash-app.zip"
     with zipfile.ZipFile(app_zip, "w", zipfile.ZIP_DEFLATED) as z:
-        for name in make_share.APP_FILES:
+        for name in make_share.app_files() + make_share.fonts():
             z.write(HERE / name, name)
-        for font in sorted((HERE / "fonts").iterdir()):
-            z.write(font, f"fonts/{font.name}")
     setup_zip = make_share.build(DIST / "Stash-setup.zip")
 
-    run("git", "add", "-A")
-    if run("git", "status", "--porcelain", capture=True):
+    # only the files that ship go into the public repo: never "git add -A", which would take whatever is lying around
+    run("git", "add", "--", *ship)
+    staged = run("git", "diff", "--cached", "--name-only", capture=True).splitlines()
+    stray = [s for s in staged if s not in ship]
+    if stray:
+        run("git", "reset", "-q")
+        sys.exit("Stopped: these were staged but aren't part of Stash, so they won't be uploaded:\n  " + "\n  ".join(stray))
+    if staged:
         run("git", "commit", "-q", "-m", f"Stash {new}")
     run("git", "push", "-q", "origin", "HEAD")
     run("gh", "release", "create", f"v{new}", str(app_zip), str(setup_zip), "--title", f"Stash {new}",

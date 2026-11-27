@@ -61,6 +61,7 @@ class Signals(QObject):
     wave = pyqtSignal(str, object, object)
     fx = pyqtSignal(int, str, str, str)  # token, song, rendered file, problem
     exported = pyqtSignal(str, str)  # saved file, problem
+    replaced = pyqtSignal(str, str, str)  # song, rendered replacement, problem
 
 
 class ThumbJob(QRunnable):
@@ -209,6 +210,22 @@ class Download(QThread):
                     break
                 except Exception as e:
                     error = e
+            if error and source == "soundcloud" and "drm" in str(error).lower():
+                # SoundCloud only streams this track encrypted, so get the same song from YouTube instead
+                self.progress.emit("SoundCloud track is DRM locked, finding it on YouTube")
+                link = M.lookup_link(self.url)
+                query = f"{link['artist']} - {link['title']}".strip(" -")
+                if not query:
+                    raise error
+                source, error = "youtube_match", None
+                for client in (None, "android"):
+                    try:
+                        with yt_dlp.YoutubeDL(self._opts(tmp, client)) as ydl:
+                            info = ydl.extract_info(f"ytsearch1:{query} audio", download=True)
+                        error = None
+                        break
+                    except Exception as e:
+                        error = e
             if error:
                 raise error
             wanted = L.VIDEO if self.want_video else {".mp3"}
@@ -238,7 +255,7 @@ class Download(QThread):
             extra = dict(self.extra)
             if extra and self.url:
                 extra["url"] = self.url
-            if not self.want_video and source == "spotify":
+            if not self.want_video and source in ("spotify", "youtube_match"):
                 artist, _, title = query.partition(" - ")
                 extra = {"url": self.url, "artist": artist if title else "", "title": title or artist}
                 try:

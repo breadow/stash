@@ -185,6 +185,26 @@ def export(src, fx, target, title=None):
     os.replace(part, target)
 
 
+ORIGINALS = L.DATA / "originals"  # songs replaced by an edited version, kept so they can be put back
+
+
+class ReplaceJob(QRunnable):
+    """Renders the edited version of a song next to the cache; the window swaps the files once it's ready."""
+    def __init__(self, path, fx, signals):
+        super().__init__()
+        self.path, self.fx, self.signals = path, full(fx), signals
+
+    def run(self):
+        FOLDER.mkdir(parents=True, exist_ok=True)
+        tag = hashlib.sha1(f"{self.path}|{json.dumps(self.fx, sort_keys=True)}".encode()).hexdigest()[:16]
+        out = FOLDER / f"replace-{tag}.mp3"
+        try:
+            export(self.path, self.fx, out)
+            self.signals.replaced.emit(self.path, str(out), "")
+        except Exception as e:
+            self.signals.replaced.emit(self.path, "", str(e) or "ffmpeg failed")
+
+
 class FxJob(QRunnable):
     def __init__(self, token, path, fx, signals):
         super().__init__()

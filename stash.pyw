@@ -4,9 +4,11 @@ import html
 import json
 import math
 import random
+import re
 import os
 import subprocess
 import sys
+import shutil
 import time
 import traceback
 from ctypes import wintypes
@@ -15,6 +17,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
 os.environ["QT_MULTIMEDIA_PREFERRED_PLUGINS"] = "windowsmediafoundation"  # DirectShow can't open most MP4s
+# Background threads (tag reading, downloads, web searches, the listener) share Python's lock with the window.
+# At the default 5 ms, Windows' coarse timer turns each wait for it into ~15 ms, so painting stutters whenever
+# one of them is busy. A short interval hands the lock back to the window at once.
+sys.setswitchinterval(0.0005)
 
 
 def refresh_path():
@@ -60,7 +66,10 @@ import fx as FX
 import library as L
 import listening
 import meta as M
+import browse
+import preview
 import ui
+import websearch as WS
 from ui import (Dropdown, FxPanel, SideButton, Toggle, Details, Glass, Header, IconButton, ListenRow, RailRow, Row, Wave, age_text, app_icon, clock, dark_titlebar,
                 is_audio, is_video, rounded, size_text)
 from workers import CopyThread, Download, ScanThread, Signals, ThumbJob, WaveJob
@@ -69,73 +78,460 @@ SERVER = "stash-library-" + os.environ.get("USERNAME", "user") + (
     "-" + str(abs(hash(os.environ["STASH_DATA"])) % 10**8) if os.environ.get("STASH_DATA") else "")
 
 
+def release_when(r):
+    """("3 hours ago", "Thursday 27 November 2026, 14:32") for a release: relative while it's recent, the date after
+    that. The exact local time is for the tooltip. Notes saved by older versions only have the day."""
+    import calendar
+    stamp = r.get("published") or ""
+    try:
+        t = calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
+        exact = time.strftime("%A %d %B %Y, %H:%M", time.localtime(t)).replace(" 0", " ")
+        precise = True
+    except ValueError:
+        try:
+            t = calendar.timegm(time.strptime(r.get("date", ""), "%Y-%m-%d"))
+        except ValueError:
+            return r.get("date", ""), ""
+        exact = time.strftime("%A %d %B %Y", time.gmtime(t)).replace(" 0", " ")
+        precise = False
+    ago = time.time() - t
+    days = (time.localtime().tm_yday - time.localtime(t).tm_yday) % 366 if ago < 86400 * 2 else int(ago // 86400)
+    if precise and ago < 60:
+        when = "Just now"
+    elif precise and ago < 3600:
+        n = int(ago // 60)
+        when = f"{n} minute{'' if n == 1 else 's'} ago"
+    elif precise and ago < 86400 and days == 0:
+        n = int(ago // 3600)
+        when = f"{n} hour{'' if n == 1 else 's'} ago"
+    elif days <= 1 and ago < 86400 * 2:
+        when = "Today" if days == 0 else "Yesterday"
+    elif ago < 86400 * 7:
+        when = f"{int(ago // 86400)} days ago"
+    elif ago < 86400 * 28:
+        n = int(ago // (86400 * 7))
+        when = f"{n} week{'' if n == 1 else 's'} ago"
+    else:
+        when = time.strftime("%d %b %Y", time.localtime(t)).lstrip("0")
+    return when, exact
+
+
 class InfoDialog(QDialog):
-    """Pick the right song from a catalogue search, or paste a link."""
+    """Song info: everything known about one song, its details to edit, and an online lookup that fills them in.
+
+    Nothing is saved while it's open. After Save, self.changes holds Meta.edit's arguments (Window.find_info
+    applies them). The music file itself is never changed."""
+    COVER = 250
+    orphans = []  # lookups still running when a window closed: kept alive until they finish
 
     def __init__(self, win, item):
         super().__init__(win)
-        self.hits, self.choice, self.thread = [], None, None
-        self.setWindowTitle("Find song info")
+        self.win, self.item = win, item
+        self.hits, self.thumbs, self.thread, self.fetch, self.want = [], {}, None, None, None
+        self.match = None         # the online release that was picked
+        self.art = None           # None: keep the cover; bytes: a new image; str: an art file name ("" = no cover)
+        self.art_pm = None        # preview of self.art
+        self.art_small = False    # self.art is only the search thumbnail (the full cover is still coming)
+        self.forget_match = False
+        self.changes = None
+        m = self.m = win.meta.get(item.fid)
+        facts = M.file_facts(item.path)
+        self.expect = int(m.get("duration") or facts["duration"] or 0)
+        self.start = {"title": win.title(item), "artist": win.artist(item),
+                      "album": m.get("album") or "", "genre": m.get("genre") or ""}
+        self.setWindowTitle("Song info")
         dark_titlebar(self)
-        self.resize(520, 520)
-        box = QVBoxLayout(self)
+        self.setStyleSheet("QPushButton#primary:disabled { background:rgba(127,216,192,46); color:rgba(246,245,243,90); }")
+        self.resize(880, 730)
+        self.setMinimumSize(760, 620)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(28, 24, 28, 20)
+        outer.setSpacing(16)
+        cols = QHBoxLayout()
+        cols.setSpacing(32)
+        outer.addLayout(cols, 1)
+
+        # ---- left: the song as it will look, and everything known about the file
+        side = QWidget()
+        side.setFixedWidth(self.COVER)
+        left = QVBoxLayout(side)
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(3)
+        self.p_art = QLabel()
+        self.p_art.setFixedSize(self.COVER, self.COVER)
+        left.addWidget(self.p_art)
+        left.addSpacing(12)
+        self.p_title = QLabel("", objectName="big")
+        self.p_title.setWordWrap(True)
+        self.p_artist = QLabel("", objectName="soft")
+        self.p_artist.setWordWrap(True)
+        self.p_album = QLabel("", objectName="dim")
+        self.p_album.setWordWrap(True)
+        for lab in (self.p_title, self.p_artist, self.p_album):
+            lab.setTextFormat(Qt.PlainText)
+            lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            left.addWidget(lab)
+        left.addSpacing(14)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(6)
+        grid.setColumnStretch(1, 1)
+        fm = self.fontMetrics()
+        room = self.COVER - 70
+
+        def link(url, text):
+            text = fm.elidedText(text, Qt.ElideRight, room)
+            return (f'<a href="{html.escape(url, True)}" style="color:{ui.SOFT}; text-decoration:underline;">'
+                    f'{html.escape(text)}</a>')
+
+        def short(url):
+            return re.sub(r"^https?://(www\.)?", "", url).rstrip("/")
+
+        rate, ch = facts["rate"], facts["channels"]
+        fmt = " · ".join(x for x in (
+            facts["format"] + (f" ({facts['codec']})" if facts["codec"] else ""),
+            f"{rate / 1000:g} kHz" if rate else "",
+            {1: "mono", 2: "stereo"}.get(ch, f"{ch} channels" if ch else "")) if x)
+        bitrate = m.get("bitrate") or facts["bitrate"]
+        added = time.strftime("%d %b %Y", time.localtime(item.mtime)).lstrip("0")
+        if time.time() - item.mtime < 86400 * 14:
+            added += f"  ({age_text(item.mtime)})"
+        url, info_url = m.get("url") or "", m.get("info_url") or ""
+        kept = (m.get("original") or {}).get("backup", "")
+        rows = [("Edited", f"{m.get('edited')} · original kept, Revert to original in the right-click menu"
+                 if kept and os.path.exists(kept) else "", kept),
+                ("Length", clock(self.expect * 1000) if self.expect else "", ""),
+                ("Quality", f"{bitrate} kbps" if bitrate else "", ""),
+                ("Format", fmt, ""),
+                ("Year", facts["year"], ""),
+                ("Size", size_text(item.size), ""),
+                ("Added", added, time.strftime("%A %d %B %Y, %H:%M", time.localtime(item.mtime))),
+                ("In", f"{item.kind} / {item.category}" if not item.linked
+                 else Path(item.path).parent.name + " (linked)", ""),
+                ("From", link(url, (M.source_of(url) or "Link") + " · " + short(url)) if url.startswith("http") else "",
+                 url),
+                ("Matched", link(info_url, (M.source_of(info_url) or "Link") + " · " + short(info_url))
+                 if info_url.startswith("http") and info_url != url else "", info_url),
+                ("File", fm.elidedText(Path(item.path).name, Qt.ElideMiddle, room) + "\n"
+                 + fm.elidedText(os.path.normpath(Path(item.path).parent), Qt.ElideMiddle, room),
+                 os.path.normpath(item.path))]
+        n = 0
+        for key, value, tip in rows:
+            if not value:
+                continue
+            k, v = QLabel(key, objectName="dim"), QLabel(value)
+            v.setWordWrap(True)
+            v.setToolTip(tip)
+            if value.startswith("<a "):
+                v.setTextFormat(Qt.RichText)
+                v.setOpenExternalLinks(True)
+                v.setTextInteractionFlags(Qt.TextBrowserInteraction)
+            else:
+                v.setTextFormat(Qt.PlainText)
+                v.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            grid.addWidget(k, n, 0, Qt.AlignTop)
+            grid.addWidget(v, n, 1)
+            n += 1
+        left.addLayout(grid)
+        reveal = QPushButton("Show in Explorer", objectName="weblink")
+        reveal.setStyleSheet("padding-left:0;")
+        reveal.clicked.connect(lambda: win.reveal(item.path))
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 2, 0, 0)
+        row.addWidget(reveal)
+        row.addStretch()
+        left.addLayout(row)
+        left.addStretch()
+        cols.addWidget(side, 0, Qt.AlignTop)
+
+        # ---- right: the details to edit, and the online lookup that can fill them in
+        right = QVBoxLayout()
+        right.setSpacing(8)
+        right.addWidget(QLabel("DETAILS", objectName="section"))
+        hint = QLabel("Saved in Stash only. The music file itself is never changed.", objectName="dim")
+        hint.setWordWrap(True)
+        right.addWidget(hint)
+        right.addSpacing(4)
+        form = QGridLayout()
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(8)
+        form.setColumnStretch(1, 1)
+        self.fields = {}
+        for n, (key, label, empty) in enumerate((("title", "Title", item.title), ("artist", "Artist", "Unknown"),
+                                                 ("album", "Album", "None"), ("genre", "Genre", "None"))):
+            e = QLineEdit(self.start[key])
+            e.setPlaceholderText(empty)
+            e.setCursorPosition(0)
+            e.textChanged.connect(self.refresh)
+            e.returnPressed.connect(self.save)
+            self.fields[key] = e
+            form.addWidget(QLabel(label, objectName="dim"), n, 0)
+            form.addWidget(e, n, 1)
+        right.addLayout(form)
+        right.addSpacing(2)
+        art_row = QHBoxLayout()
+        art_row.setSpacing(8)
+        art_row.addSpacing(fm.horizontalAdvance("Artist") + 14)
+        b_cover = QPushButton("Change cover…")
+        b_cover.clicked.connect(self.pick_cover)
+        self.b_nocover = QPushButton("Remove cover")
+        self.b_nocover.clicked.connect(self.remove_cover)
+        b_tags = QPushButton("Use the file's own tags")
+        b_tags.setToolTip("Go back to the title, artist, album, genre and cover written in the file")
+        b_tags.clicked.connect(self.use_tags)
+        for b in (b_cover, self.b_nocover, b_tags):
+            art_row.addWidget(b)
+        art_row.addStretch()
+        right.addLayout(art_row)
+        right.addSpacing(18)
+        right.addWidget(QLabel("LOOK IT UP ONLINE", objectName="section"))
+        sub = QLabel("Pick a release to fill in the details and cover above. Nothing is saved until you press Save."
+                     + (f" ✓ marks the same length as yours ({self.expect // 60}:{self.expect % 60:02d})."
+                        if self.expect else ""), objectName="dim")
+        sub.setWordWrap(True)
+        right.addWidget(sub)
+        right.addSpacing(4)
         top = QHBoxLayout()
-        self.query = QLineEdit((win.artist(item) + " " + win.title(item)).strip())
+        top.setSpacing(8)
+        self.query = QLineEdit((win.artist(item) + " " + win.title(item)).strip(), objectName="search")
+        first = re.split(r",|&| x |\bfeat\.?|\bft\.?", win.artist(item), maxsplit=1)[0]
+        self.alt = " ".join((first + " " + re.sub(r"[\(\[].*?[\)\]]", " ", win.title(item))).split())
         self.query.setPlaceholderText("Artist and title, or a Spotify / SoundCloud / YouTube link")
+        self.query.setCursorPosition(0)
+        glass = QLabel(ui.SEARCH, self.query)
+        glass.setStyleSheet(f"font-family:'{ui.ICONS}'; font-size:16px; color:{ui.DIM};")
+        glass.setGeometry(17, 12, 20, 20)
+        glass.setAttribute(Qt.WA_TransparentForMouseEvents)
         go = QPushButton("Search")
+        go.setMinimumHeight(44)
         go.clicked.connect(self.search)
         self.query.returnPressed.connect(self.search)
         top.addWidget(self.query, 1)
         top.addWidget(go)
-        box.addLayout(top)
+        right.addLayout(top)
+        right.addSpacing(4)
         self.list = QListWidget()
-        self.list.setIconSize(QSize(48, 48))
+        self.list.setItemDelegate(ui.HitRow(self.list, self.expect))
+        self.list.setMouseTracking(True)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.list.setTextElideMode(Qt.ElideRight)
         self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
-        self.list.itemDoubleClicked.connect(lambda *_: self.use())
-        box.addWidget(self.list, 1)
+        self.list.itemClicked.connect(lambda it: self.pick(self.list.row(it)))
+        self.list.installEventFilter(self)
+        self.list.setMinimumHeight(150)
+        right.addWidget(self.list, 1)
+        self.empty = QLabel("", self.list, objectName="dim")
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setWordWrap(True)
+        self.empty.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.found = QLabel("", objectName="dim")
+        right.addWidget(self.found)
+        cols.addLayout(right, 1)
+
         bottom = QHBoxLayout()
-        self.note = QLabel("", objectName="dim")
-        use = QPushButton("Use this", objectName="primary")
-        use.clicked.connect(self.use)
-        for b in (go, use):
+        bottom.setSpacing(8)
+        self.note = QLabel("", objectName="soft")
+        self.note.setWordWrap(True)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        self.save_btn = QPushButton("Save", objectName="primary")
+        self.save_btn.setMinimumWidth(96)
+        self.save_btn.clicked.connect(self.save)
+        for b in (go, cancel, self.save_btn, b_cover, self.b_nocover, b_tags, reveal):
             b.setAutoDefault(False)
+            b.setDefault(False)
+            b.setCursor(Qt.PointingHandCursor)
         bottom.addWidget(self.note, 1)
-        bottom.addWidget(use)
-        box.addLayout(bottom)
+        bottom.addWidget(cancel)
+        bottom.addWidget(self.save_btn)
+        outer.addLayout(bottom)
+        self.refresh()
+        self.fields["title"].setFocus()
         self.search()
+
+    # ---- what the song will look like after Save
+    def values(self):
+        return {k: e.text().strip() for k, e in self.fields.items()}
+
+    def cover_preview(self, title):
+        c = self.COVER
+        if self.art is None:
+            pm = self.win.cover(self.item, c, 18)
+        else:
+            pm = rounded(self.art_pm, c, c, 18) if self.art_pm and not self.art_pm.isNull() else None
+        return pm or ui.tile_pixmap(title, c, c, 18, c * 3 // 10)
+
+    def refresh(self, *_):
+        v = self.values()
+        title = v["title"] or self.item.title
+        self.p_title.setText(title)
+        self.p_artist.setText(v["artist"])
+        self.p_artist.setVisible(bool(v["artist"]))
+        self.p_album.setText("  ·  ".join(x for x in (v["album"], v["genre"]) if x))
+        self.p_album.setVisible(bool(self.p_album.text()))
+        self.p_art.setPixmap(self.cover_preview(title))
+        has_cover = bool(self.m.get("art")) if self.art is None else bool(self.art)
+        self.b_nocover.setVisible(has_cover)
+        changed = [k for k in ("title", "artist", "album", "genre") if v[k] != self.start[k]]
+        if self.art is not None:
+            changed.append("cover")
+        what = ", ".join(changed[:-1]) + (" and " if len(changed) > 1 else "") + (changed[-1] if changed else "")
+        if self.match:
+            src = self.match.get("source") or M.source_of(self.match.get("url")) or "the catalogue"
+            text = f"Filled in from {src}" + (f": {what} will change." if changed else ". Nothing differs from now.")
+        elif changed or self.forget_match:
+            text = " ".join(x for x in (what[:1].upper() + what[1:] + " will change." if changed else "",
+                                        "The online match will be forgotten." if self.forget_match else "") if x)
+        else:
+            text = ""
+        self.note.setText(text)
+        self.save_btn.setEnabled(bool(changed or self.match or self.forget_match))
+
+    # ---- cover
+    def pick_cover(self, *_):
+        path, _ = QFileDialog.getOpenFileName(self, "Pick a cover image", str(Path.home() / "Pictures"),
+                                              "Images (*.jpg *.jpeg *.png *.webp *.bmp *.gif)")
+        if not path:
+            return
+        try:
+            data = Path(path).read_bytes()
+        except OSError as e:
+            return self.note.setText(f"Couldn't read that image: {e}")
+        pm = QPixmap()
+        if not pm.loadFromData(data):
+            return self.note.setText("That file isn't an image Stash can read.")
+        self.art, self.art_pm, self.art_small, self.want = data, pm, False, None
+        self.refresh()
+
+    def remove_cover(self, *_):
+        self.art, self.art_pm, self.art_small, self.want = "", None, False, None
+        self.refresh()
+
+    def use_tags(self, *_):
+        """Back to what's written in the file: its tags, its embedded cover, no online match."""
+        tags = M.read_tags(self.item.path)
+        for k, e in self.fields.items():
+            e.setText(tags.get(k) or (self.item.title if k == "title" else ""))
+            e.setCursorPosition(0)
+        name = tags.get("art") or ""
+        if name:  # the cover inside the file
+            self.art, self.art_small = name, False
+            self.art_pm = QPixmap(str(M.ART / name))
+            if self.art == (self.m.get("art") or ""):
+                self.art = None  # the same cover as now
+        else:  # none inside: the one from where it was downloaded, like when it was first added
+            self.art, self.art_pm, self.art_small = None, None, False
+            if (self.m.get("url") or "").startswith("http"):
+                self.get_cover({"url": self.m["url"], "cover": ""})
+        self.match = None
+        self.forget_match = bool(self.m.get("info_url"))
+        self.list.clearSelection()
+        self.refresh()
+
+    # ---- online lookup
+    def eventFilter(self, obj, e):
+        if obj is self.list and e.type() == QEvent.Resize:
+            self.empty.setGeometry(20, 0, self.list.width() - 40, self.list.height())
+        elif obj is self.list and e.type() == QEvent.KeyPress and e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.pick(self.list.currentRow())
+            return True
+        return super().eventFilter(obj, e)
 
     def search(self, *_):
         if self.thread and self.thread.isRunning():
             return
-        self.note.setText("Searching")
+        self.found.setText("")
+        self.empty.setText("Searching…")
         self.list.clear()
-        self.thread = M.LookupThread(self.query.text())
+        self.hits = []
+        self.thread = M.LookupThread(self.query.text(), self.alt)
         self.thread.found.connect(self.show_hits)
         self.thread.start()
 
     def show_hits(self, hits, problem):
         self.hits = hits
-        self.note.setText(problem)
-        for h in hits:
-            length = f"   {h['duration'] // 60}:{h['duration'] % 60:02d}" if h["duration"] else ""
-            it = QListWidgetItem(f"{h['title']}{length}\n{h['artist']}" + (f"  ·  {h['album']}" if h["album"] else ""))
-            pm = QPixmap()
-            if pm.loadFromData(h.pop("bytes", b"")):
-                it.setIcon(QIcon(rounded(pm, 48, 48, 4)))
-            self.list.addItem(it)
+        problem = problem or "No matches."
+        if "Try just" not in problem:
+            problem += "\nTry just the artist and title, or paste a link."
+        self.empty.setText("" if hits else problem)
         if hits:
-            self.list.setCurrentRow(0)
+            n = len(hits)
+            same = sum(1 for h in hits if self.expect and abs((h["duration"] or 0) - self.expect) <= 3)
+            self.found.setText(f"{n} result{'' if n == 1 else 's'}" + (f", {same} the same length" if same else "")
+                               + ". Click one to fill in the details.")
+        for h in hits:
+            h.setdefault("source", M.source_of(h.get("url", "")) or "Deezer")
+            data = h.pop("bytes", b"")
+            self.thumbs[h.get("url", "")] = data
+            pm = QPixmap()
+            it = QListWidgetItem(h["title"])
+            it.setData(Qt.UserRole, h)
+            it.setData(Qt.UserRole + 1, rounded(pm, 50, 50, 9) if pm.loadFromData(data) else None)
+            it.setToolTip(h.get("url", ""))
+            self.list.addItem(it)
+        if hits:  # the keyboard starts on the best guess (the first one that's the same length); picking is up to you
+            best = next((n for n, h in enumerate(hits) if self.expect and abs((h["duration"] or 0) - self.expect) <= 3), 0)
+            from PyQt5.QtCore import QItemSelectionModel
+            self.list.setCurrentRow(best, QItemSelectionModel.NoUpdate)
 
-    def use(self):
-        if 0 <= self.list.currentRow() < len(self.hits):
-            self.choice = self.hits[self.list.currentRow()]
-            self.accept()
+    def pick(self, row):
+        """Fill the details and cover from a result. Nothing is saved yet."""
+        if not 0 <= row < len(self.hits):
+            return
+        h = self.match = self.hits[row]
+        self.forget_match = False
+        for k in ("title", "artist", "album"):
+            if h.get(k):
+                self.fields[k].setText(h[k])
+                self.fields[k].setCursorPosition(0)
+        pm = QPixmap()
+        small = self.thumbs.get(h.get("url", ""), b"")
+        if small and pm.loadFromData(small):
+            self.art, self.art_pm, self.art_small = small, pm, True
+        else:
+            self.art, self.art_pm, self.art_small = None, None, False
+        self.refresh()
+        self.get_cover(h)
+
+    def get_cover(self, hit):
+        """Fetch a full-size cover in the background; it becomes the new cover unless something else is chosen first."""
+        if self.fetch and self.fetch.isRunning():
+            self.fetch.found.disconnect()
+            InfoDialog.orphans.append(self.fetch)
+            self.fetch.finished.connect(lambda t=self.fetch: InfoDialog.orphans.remove(t))
+        self.want = hit.get("url", "")
+        self.fetch = M.CoverThread(hit)
+        self.fetch.found.connect(self.on_cover)
+        self.fetch.start()
+
+    def on_cover(self, url, data):
+        if url != self.want or not data:
+            return
+        self.want = None
+        pm = QPixmap()
+        if pm.loadFromData(data):
+            import hashlib
+            same = hashlib.sha1(data).hexdigest()[:20] + ".jpg" == self.m.get("art")  # how M.save_art names it
+            self.art, self.art_pm, self.art_small = (None, None, False) if same else (data, pm, False)
+            self.refresh()
+
+    # ---- closing
+    def save(self, *_):
+        if not self.save_btn.isEnabled():
+            return
+        v = self.values()
+        fields = {k: v[k] for k in v if v[k] != self.start[k]}
+        if self.forget_match and not self.match:
+            fields["info_url"] = ""
+        art = None if self.art_small else self.art  # only the thumbnail so far: Meta.edit fetches the full cover
+        self.changes = {"fields": fields, "art": art, "match": self.match}
+        self.accept()
 
     def done(self, code):
-        if self.thread:
-            self.thread.wait(20000)
+        for t in (self.thread, self.fetch):
+            if t and t.isRunning():  # don't wait for the network: let it finish on its own
+                t.found.disconnect()
+                InfoDialog.orphans.append(t)
+                t.finished.connect(lambda t=t: InfoDialog.orphans.remove(t))
         super().done(code)
 
 
@@ -280,6 +676,18 @@ class SettingsDialog(QDialog):
         self.pause_others.toggled.connect(lambda on: (win.lib.settings.__setitem__("pause_others", on),
                                                       win.lib.save_settings()))
         r.controls.addWidget(self.pause_others)
+        self.line(card)
+        r = self.row(card, "When you close the window",
+                     "Hidden in the tray, Stash keeps the hotkey and downloads going. Minimised, it stays on the "
+                     "taskbar and keeps playing. Quit closes it completely.")
+        self.close_pick = Dropdown()
+        for label, key in CLOSE_CHOICES:
+            self.close_pick.addItem(label, key)
+        self.close_pick.setCurrentIndex(max(0, self.close_pick.findData(win.close_action())))
+        self.close_pick.currentIndexChanged.connect(
+            lambda _: (win.lib.settings.__setitem__("close_action", self.close_pick.currentData()),
+                       win.lib.save_settings()))
+        r.controls.addWidget(self.close_pick)
 
         # -- Updates
         card = self.card(lay, "Updates")
@@ -308,7 +716,7 @@ class SettingsDialog(QDialog):
         card = self.card(lay, "Keyboard shortcuts")
         hot, grab = win.lib.settings.get("hotkey", "Ctrl+Alt+Space"), win.lib.settings.get("grab_hotkey", "Ctrl+Alt+D")
         keys = [(hot, "Open or hide Stash"), (grab, "Download what's playing"), ("Space", "Play / pause"),
-                ("Enter", "Play the selected song"), ("Ctrl+C", "Copy the file"), ("Ctrl+D", "Favourite"),
+                ("Ctrl+Enter", "Show in Explorer"), ("Ctrl+C", "Copy the file"), ("Ctrl+D", "Favourite"),
                 ("F2", "Rename"), ("Del", "Delete"), ("Ctrl+F", "Search"), ("Esc", "Hide Stash")]
         grid = QGridLayout()
         grid.setContentsMargins(0, 12, 0, 6)
@@ -411,11 +819,10 @@ class SettingsDialog(QDialog):
                 tag = QLabel(badge, objectName="key")
                 row.addWidget(tag)
             row.addStretch()
-            try:
-                when = time.strftime("%d %b %Y", time.strptime(r["date"], "%Y-%m-%d")).lstrip("0")
-            except ValueError:
-                when = r["date"]
-            row.addWidget(QLabel(when, objectName="dim"))
+            when, exact = release_when(r)
+            stamp = QLabel(when, objectName="dim")
+            stamp.setToolTip(exact)
+            row.addWidget(stamp)
             bl.addLayout(row)
             lines = []
             for line in r["notes"].splitlines():
@@ -571,6 +978,7 @@ class Window(QWidget):
         self.sig.wave.connect(self.on_wave)
         self.sig.fx.connect(self.on_fx)
         self.sig.exported.connect(self.on_exported)
+        self.sig.replaced.connect(self.on_replaced)
         self.fx_timer = QTimer(self, singleShot=True, interval=260)  # wait for a dragged dial to settle
         self.fx_timer.timeout.connect(self.reload_fx)
         self.build()
@@ -638,6 +1046,7 @@ class Window(QWidget):
             row.get.connect(self.grab)
             row.show_it.connect(self.show_grabbed)
             row.pick.connect(self.pick_remote)
+            row.toggle.connect(self.toggle_remote)
             sl.addWidget(row)
         sl.addSpacing(4)
         self.settings_btn = SideButton(ui.GEAR, "Settings")
@@ -656,6 +1065,13 @@ class Window(QWidget):
         glass.setStyleSheet(f"font-family:'{ui.ICONS}'; font-size:16px; color:{ui.DIM};")
         glass.setGeometry(17, 12, 20, 20)
         glass.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.search_clear = QPushButton(chr(0xE711), self.search, objectName="searchclear")
+        self.search_clear.setCursor(Qt.ArrowCursor)
+        self.search_clear.setFocusPolicy(Qt.NoFocus)
+        self.search_clear.setToolTip("Clear (Esc)")
+        self.search_clear.clicked.connect(lambda: (self.search.clear(), self.search.setFocus()))
+        self.search_clear.hide()
+        self.search.textChanged.connect(lambda t: self.search_clear.setVisible(bool(t)))
         mid.addWidget(self.search)
 
         self.getbar = Glass(20)
@@ -681,11 +1097,33 @@ class Window(QWidget):
         self.getbar.hide()
         mid.addWidget(self.getbar)
 
+        # the library list, or an album / artist page opened from the player bar
+        self.pages = QStackedWidget()
+        libpage = QWidget()
+        lib_lay = QVBoxLayout(libpage)
+        lib_lay.setContentsMargins(0, 0, 0, 0)
+        lib_lay.setSpacing(8)
+        self.pages.addWidget(libpage)
+        self.browse = browse.Page(self.in_library)
+        self.browse.back.connect(self.browse_back)
+        self.browse.open_album.connect(lambda i: self.open_page("album", album_id=i))
+        self.browse.open_artist.connect(lambda i: self.open_page("artist", artist_id=i))
+        self.browse.act.connect(self.browse_act)
+        self.browse.get_all.connect(self.browse_get_all)
+        self.pages.addWidget(self.browse)
+        mid.addWidget(self.pages, 1)
+        self.history, self.page_jobs = [], []
+        # downloads: one queue for everything (search results, album / artist pages, pasted links), several at once
+        self.dl_queue, self.dl_running, self.dl_keys, self.dl_saved, self.dl_failed = [], {}, set(), [], 0
+        self.bar_click = QTimer(self, singleShot=True, interval=QApplication.doubleClickInterval())
+        self.bar_click.timeout.connect(self.bar_clicked)
+        self.bar_target = None
+
         title = QHBoxLayout()
         title.setContentsMargins(12, 10, 12, 2)
         self.heading = QLabel("", objectName="heading")
         self.summary = QLabel("", objectName="dim")
-        self.halo = QGraphicsDropShadowEffect(self.heading)
+        self.halo = ui.CachedShadow(self.heading)  # blurs once, not on every frame of scrolling under it
         self.halo.setOffset(0, 0)
         self.halo.setBlurRadius(60)
         self.halo.setColor(self.accent)
@@ -698,7 +1136,7 @@ class Window(QWidget):
         title.addWidget(self.heading)
         title.addStretch()
         title.addWidget(self.summary, 0, Qt.AlignBottom)
-        mid.addLayout(title)
+        lib_lay.addLayout(title)
 
         self.model = Model()
         self.list = QListView()
@@ -725,8 +1163,56 @@ class Window(QWidget):
         self.scroll_to = 0
         self.header = Header(self)
         self.header.sort.connect(self.on_sort)
-        mid.addWidget(self.header)
-        mid.addWidget(self.list, 1)
+        # while searching: a way to look online too, right under the heading where it's seen
+        self.webhint = ui.LinkChip(ui.GLOBE)
+        self.webhint.clicked.connect(lambda: self.update_web(force=True))
+        self.webhint.hide()
+        hint_row = QHBoxLayout()
+        hint_row.setContentsMargins(10, 0, 12, 4)
+        hint_row.addWidget(self.webhint)
+        hint_row.addStretch()
+        lib_lay.addLayout(hint_row)
+        lib_lay.addWidget(self.header)
+        lib_lay.addWidget(self.list, 1)
+
+        # songs that aren't in the library yet, from YouTube / SoundCloud / Deezer
+        self.webbox = QWidget()
+        wb = QVBoxLayout(self.webbox)
+        wb.setContentsMargins(0, 0, 0, 0)
+        wb.setSpacing(6)
+        wh = QHBoxLayout()
+        wh.setContentsMargins(12, 4, 4, 0)
+        self.webtitle = QLabel("Not in your library. Found online:", objectName="soft")
+        self.webnote = QLabel("", objectName="dim")
+        wh.addWidget(self.webtitle)
+        wh.addSpacing(10)
+        wh.addWidget(self.webnote, 1)
+        wb.addLayout(wh)
+        # each result has its own preview and download buttons; previews have their own player
+        self.previewer = preview.Previewer(self)
+        self.previewer.changed.connect(self.on_preview_changed)
+        self.previewer.started.connect(self.on_preview_started)
+        self.previewer.failed.connect(lambda t, m: self.say(f"{t}: {m}" if t else m, 8000))
+        self.web_state = {}  # hit key -> download state: 'busy' / 'done' / 'failed'
+        self.preview_web = False  # the preview playing came from the online results (not an album page)
+        self.hit_tick = QTimer(self, interval=33)
+        self.hit_tick.timeout.connect(self.on_preview_changed)
+        self.web = QListWidget(objectName="web")
+        self.web.setItemDelegate(ui.HitRow(self.web, buttons=True, status=self.hit_status, cover_click=True))
+        self.web.setMouseTracking(True)
+        self.web.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.web.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.web.itemDoubleClicked.connect(lambda it: self.web_get(it.data(Qt.UserRole) or {}))
+        self.web_buttons = ui.HitButtons(self.web)
+        self.web_buttons.clicked.connect(lambda act, h: self.hit_action(act, h, web=True))
+        self.browse.songs.itemDelegate().status = self.hit_status
+        self.browse.hit_buttons.clicked.connect(lambda act, h: self.hit_action(act, h, web=False))
+        wb.addWidget(self.web, 1)
+        self.webbox.hide()
+        lib_lay.addWidget(self.webbox, 1)
+        self.web_hits, self.web_query, self.web_shown, self.web_cache, self.web_threads = [], "", "", {}, []
+        self.web_timer = QTimer(self, singleShot=True, interval=550)
+        self.web_timer.timeout.connect(self.web_search)
 
         panel = self.details = Details()
         panel.setFixedWidth(292)
@@ -755,7 +1241,7 @@ class Window(QWidget):
         grid.setVerticalSpacing(5)
         grid.setColumnStretch(1, 1)
         self.facts = []
-        for n in range(9):
+        for n in range(10):
             k, v = QLabel("", objectName="dim"), QLabel("")
             v.setTextFormat(Qt.PlainText)
             v.setWordWrap(True)
@@ -764,7 +1250,9 @@ class Window(QWidget):
             self.facts.append((k, v))
         d.addLayout(grid)
         d.addStretch()
-        self.b_find = QPushButton("Find song info")
+        self.b_find = QPushButton("Song info…")
+        self.b_find.setToolTip("See everything about this song, edit its title, artist, album, genre and cover, "
+                               "or match it with an online release")
         self.b_find.clicked.connect(self.find_info)
         self.b_open = QPushButton("Open source page")
         self.b_open.clicked.connect(self.open_source)
@@ -798,6 +1286,10 @@ class Window(QWidget):
             words.addWidget(lab)
         words.addStretch()
         b.addLayout(words)
+        self.bar_labels = (self.nowart, self.now, self.nowsub)
+        for w in self.bar_labels:  # click: album / artist page. Double-click: play / pause
+            w.installEventFilter(self)
+            w.setCursor(Qt.PointingHandCursor)
         prev, nxt = IconButton(ui.PREV, "Previous"), IconButton(ui.NEXT, "Next")
         self.playbtn = IconButton(ui.PLAY, "Play / pause", 18, 76)
         self.playbtn.disc = QColor(ui.TEXT)
@@ -878,6 +1370,8 @@ class Window(QWidget):
         self.scanner.start()
 
     def scan_finished(self):
+        if hasattr(self, "pages") and self.pages.currentIndex() == 1:
+            self.browse.refresh()  # a download may have just landed
         if self.rescan_again:
             self.rescan_again = False
             self.rescan_timer.start()
@@ -903,6 +1397,9 @@ class Window(QWidget):
         if not getattr(self, "resumed", False):
             self.resumed = True
             self.resume()
+        then, self.after_scan = getattr(self, "after_scan", None), None
+        if then:
+            then()
 
     # ---- song info -------------------------------------------------------
     def load_meta(self):
@@ -931,26 +1428,27 @@ class Window(QWidget):
     def artist(self, item):
         return self.meta.get(item.fid).get("artist") or ""
 
-    def cover(self, item, size, radius=10):
+    def cover(self, item, size, radius=10, dpr=1.0):
         name = self.meta.get(item.fid).get("art")
         if not name:
             return None
-        if (name, size) not in self.covers:
+        key = (name, size) if dpr == 1 else (name, size, dpr)  # list rows: made at the screen's pixel size
+        if key not in self.covers:
             pm = QPixmap(str(M.ART / name))
-            self.covers[name, size] = None if pm.isNull() else rounded(pm, size, size, radius)
-        return self.covers[name, size]
+            self.covers[key] = None if pm.isNull() else rounded(pm, size, size, radius, dpr)
+        return self.covers[key]
 
-    def row_cover(self, item, w, h):
+    def row_cover(self, item, w, h, dpr=1.0):
         if is_audio(item.path):
-            return self.cover(item, h, 9 if h < 50 else 12) if w == h else (self.cover(item, w, 9) or self.cover(item, h, 9))
+            return self.cover(item, h, 9 if h < 50 else 12, dpr) if w == h else (self.cover(item, w, 9, dpr) or self.cover(item, h, 9, dpr))
         if item.kind not in ("Videos", "Images") and not is_video(item.path):
             return None
         pm = self.thumb(item)
         if not pm:
             return None
-        key = (item.path, w)
+        key = (item.path, w) if dpr == 1 else (item.path, w, dpr)
         if key not in self.covers:
-            self.covers[key] = rounded(pm, w, h, 9)
+            self.covers[key] = rounded(pm, w, h, 9, dpr)
         return self.covers[key]
 
     def look(self, item):
@@ -1169,11 +1667,14 @@ class Window(QWidget):
             if audio:
                 side = self.art_side()
                 self.art.setFixedSize(side, side)
-                pm = self.cover(item, side, 18) or ui.tile_pixmap(self.title(item), side, side, 18, side * 3 // 10)
+                # made at the screen's pixel size, so the panel's repaints (many a second while music plays)
+                # don't rescale it every time
+                pm = self.cover(item, side, 18, self.art.devicePixelRatioF()) or \
+                    ui.tile_pixmap(self.title(item), side, side, 18, side * 3 // 10)
             else:
                 self.art.setFixedSize(252, 142)
                 small = self.thumb(item) if item.kind != "Files" else None
-                pm = rounded(small, 252, 142, 16) if small else QPixmap()
+                pm = rounded(small, 252, 142, 16, self.art.devicePixelRatioF()) if small else QPixmap()
             self.art.setPixmap(pm)
             one = len(rows) == 1
             self.d_title.setText(self.title(item) if one else f"{len(rows)} selected")
@@ -1190,7 +1691,8 @@ class Window(QWidget):
                          ("Length", length), ("Video", pixels),
                          ("Quality", f"{m['bitrate']} kbps" if m.get("bitrate") else ""),
                          ("Size", size_text(item.size)), ("Added", age_text(item.mtime)),
-                         ("From", M.source_of(m.get("url")))]
+                         ("From", M.source_of(m.get("url"))),
+                         ("Edited", f"{m['edited']} (original kept)" if self.edited(item) else "")]
                 if item.kind in ("Videos", "Images") and item.path not in self.probed:
                     self.probed[item.path] = ("", "")
                     t = M.ProbeThread(item.path)
@@ -1226,12 +1728,13 @@ class Window(QWidget):
         if not rows:
             return
         dialog = InfoDialog(self, rows[0])
-        if dialog.exec_() == QDialog.Accepted and dialog.choice:
+        if dialog.exec_() == QDialog.Accepted and dialog.changes:
             try:
-                self.meta.apply_choice(rows[0].fid, dialog.choice)
+                self.meta.edit(rows[0].fid, **dialog.changes)
             except Exception as e:
                 self.say(f"Couldn't save that: {e}")
             self.refilter()
+            self.show_details()
             if rows[0].path == self.current:
                 self.show_now(rows[0])
 
@@ -1293,6 +1796,7 @@ class Window(QWidget):
             else f"{Path(what).name} folder")
 
     def on_rail(self, item, _=None):
+        self.close_browse()
         if item and item.data(Qt.UserRole):
             self.view_key = tuple(item.data(Qt.UserRole))
             self.refilter()
@@ -1348,12 +1852,191 @@ class Window(QWidget):
                 sel.select(self.model.index(n), sel.Select)
             sel.setCurrentIndex(self.model.index(kept[0]), sel.NoUpdate)
             self.list.verticalScrollBar().setValue(scroll)
-        elif rows:  # while searching, Enter should always hit the best match
+        elif rows:  # while searching, the best match is the one picked (Space, Ctrl+Enter and the details act on it)
             self.list.setCurrentIndex(self.model.index(0))
         self.empty.setText("" if rows else ("Nothing matches that search." if words else
                                             "Nothing here yet.\nDrop files onto this window to add them."))
         self.empty.resize(self.list.size())
         self.show_details()
+        self.update_web(rows)
+
+    # ---- web search (songs you don't have yet) ---------------------------
+    def update_web(self, rows=None, force=False):
+        """No library match: look online by itself. Some matches: offer to look online."""
+        if not hasattr(self, "webbox"):
+            return
+        q = "" if self.is_url() else " ".join(self.search.text().split())
+        if rows is None:
+            rows = self.model.rows
+        if len(q) < 2:
+            self.web_timer.stop()
+            self.web_shown = ""
+            if self.preview_web and self.webbox.isVisible():
+                self.previewer.stop()  # its row is going away
+            for w in (self.webbox, self.webhint):
+                w.hide()
+            for w in (self.list, self.header):
+                w.show()
+            return
+        online = force or not rows or self.web_shown == q
+        self.webhint.setText(f"Not it? Search YouTube, SoundCloud and Deezer for “{q}”")
+        self.webhint.setVisible(not online)
+        self.webbox.setVisible(online)
+        for w in (self.list, self.header):
+            w.setVisible(bool(rows))
+        self.webtitle.setText("Found online:" if rows else "Not in your library. Found online:")
+        if not online:
+            return
+        self.web_shown = q
+        if q in self.web_cache:
+            self.web_timer.stop()
+            if q != self.web_query:
+                self.on_web(q, *self.web_cache[q])
+        elif q != self.web_query or not self.web_timer.isActive():
+            self.web_query = q
+            self.web_hits = []
+            self.web.clear()
+            self.webnote.setText("Searching…")
+            self.web_timer.start(0 if force else 550)
+
+    def web_search(self):
+        q = self.web_query
+        job = WS.Search(q)
+        job.found.connect(self.on_web)
+        job.finished.connect(lambda: self.web_threads.remove(job))
+        self.web_threads.append(job)
+        job.start()
+
+    def on_web(self, q, hits, problem):
+        if hits or not problem.startswith("Couldn't"):
+            self.web_cache[q] = (hits, problem)
+        if q != self.web_shown:
+            return  # the search changed while this one ran
+        self.web_query = q
+        self.web_hits = hits
+        self.web.clear()
+        self.webnote.setText(problem or f"{len(hits)} result{'' if len(hits) == 1 else 's'}, best match first")
+        for h in hits:
+            it = QListWidgetItem(h["title"])
+            pm = QPixmap()
+            it.setData(Qt.UserRole, h)
+            it.setData(Qt.UserRole + 1, rounded(pm, 50, 50, 9) if h.get("bytes") and pm.loadFromData(h["bytes"]) else None)
+            it.setToolTip(h["url"])
+            self.web.addItem(it)
+        if hits:
+            self.web.setCurrentRow(0)
+
+    def web_get(self, h):
+        """Download one online result (its row shows the progress)."""
+        if h:
+            self.queue_download(lambda: WS.job_for(h, self.lib), h["title"], preview.key(h))
+
+    # ---- downloads: one queue, a few at a time -----------------------------
+    MAX_DOWNLOADS = 4  # finding, downloading and converting a song takes ~7 s; four at once keeps the line moving
+
+    def queue_download(self, make, label, key=None, check=None):
+        """make() -> a Download-like job (finished_ok, failed, progress). key: a search-result row to keep up to date.
+        check() -> True when it turns out not to be needed any more (already in the library by the time it's up)."""
+        if key is not None:
+            if key in self.dl_keys or self.web_state.get(key) == "done":
+                return
+            self.dl_keys.add(key)
+            self.set_hit_state(key, "busy")
+        if not self.dl_running and not self.dl_queue:
+            self.dl_saved, self.dl_failed = [], 0  # a fresh batch
+        self.dl_queue.append((make, label, key, check))
+        self.pump_downloads()
+
+    def pump_downloads(self):
+        while self.dl_queue and len(self.dl_running) < self.MAX_DOWNLOADS:
+            make, label, key, check = self.dl_queue.pop(0)
+            if check and check():
+                if key is not None:
+                    self.dl_keys.discard(key)
+                    self.set_hit_state(key, "done")
+                continue
+            job = make()
+            self.dl_running[job] = [label, ""]
+            job.progress.connect(lambda t, job=job: self.dl_progress(job, t))
+            job.finished_ok.connect(self.on_downloaded)
+            job.finished_ok.connect(lambda path, *_, label=label: self.dl_saved.append(os.path.basename(path)))
+            job.failed.connect(lambda m, label=label, key=key: self.dl_fail(label, key, m))
+            if key is not None:
+                job.finished_ok.connect(lambda *_, key=key: self.set_hit_state(key, "done"))
+
+            def done(job=job, key=key):
+                self.dl_running.pop(job, None)
+                self.dl_keys.discard(key)
+                if job in self.jobs:
+                    self.jobs.remove(job)
+                self.pump_downloads()
+            job.finished.connect(done)
+            self.jobs.append(job)
+            job.start()
+        self.show_downloads()
+
+    def dl_progress(self, job, text):
+        if job in self.dl_running:
+            self.dl_running[job][1] = text
+            self.show_downloads()
+
+    def dl_fail(self, label, key, problem):
+        self.dl_failed += 1
+        if key is not None:
+            self.set_hit_state(key, "failed")
+        self.say(f"{label}: {problem}", 12000)
+
+    def show_downloads(self):
+        running, waiting = list(self.dl_running.values()), len(self.dl_queue)
+        if not running:
+            if len(self.dl_saved) > 1:  # a batch just finished (a single song says "Saved …" itself)
+                failed = f", {self.dl_failed} couldn't be downloaded" if self.dl_failed else ""
+                self.say(f"Downloaded {len(self.dl_saved)} songs{failed}.", 9000)
+            return
+        if len(running) == 1 and not waiting:
+            label, text = running[0]
+            return self.say(f"{label}: {text}" if text else f"Getting {label}", 0)
+        names = ", ".join(r[0] for r in running[:2]) + (f" and {len(running) - 2} more" if len(running) > 2 else "")
+        bits = [f"Downloading {len(running)} at once: {names}"]
+        if waiting:
+            bits.append(f"{waiting} waiting")
+        if self.dl_saved:
+            bits.append(f"{len(self.dl_saved)} done")
+        self.say("  ·  ".join(bits), 0)
+
+    # ---- per-row buttons on online results and album / artist pages --------
+    def hit_status(self, h):
+        return self.web_state.get(preview.key(h), ""), self.previewer.status(h), self.previewer.progress()
+
+    def set_hit_state(self, k, state):
+        self.web_state[k] = state
+        self.on_preview_changed()
+
+    def hit_action(self, act, h, web):
+        if act == "preview":
+            self.preview_web = web
+            self.previewer.toggle(h)
+        elif act == "play":  # in the library already (album / artist pages)
+            self.browse_act(h)
+        elif act == "get":
+            self.web_get(h) if web else self.browse_get_all([h])
+
+    def on_preview_started(self):
+        """A preview is about to play: the main player makes way (and lends it its volume)."""
+        self.previewer.set_volume(self.player.volume(), self.player.isMuted())
+        if self.player.state() == QMediaPlayer.PlayingState:
+            self.player.pause()
+
+    def on_preview_changed(self):
+        # download spinners turn (the previewer ticks its own spinner and progress ring)
+        busy = "busy" in self.web_state.values()
+        if busy and not self.hit_tick.isActive():
+            self.hit_tick.start()
+        elif not busy:
+            self.hit_tick.stop()
+        for v in (self.web, self.browse.songs):
+            if v.isVisible():
+                v.viewport().update()
 
     def thumb(self, item):
         if item.path in self.thumbs:
@@ -1580,8 +2263,12 @@ class Window(QWidget):
             self.fx_panel = FxPanel(FX.PRESETS, self)
             self.fx_panel.changed.connect(self.on_fx_changed)
             self.fx_panel.save.connect(self.save_fx_copy)
+            self.fx_panel.replace.connect(self.replace_fx)
+            self.fx_panel.revert.connect(lambda: self.revert_fx(self.fx_song()))
         panel = self.fx_panel
         panel.set_fx(self.fx, FX.name_of(self.fx))
+        song = self.fx_song()
+        panel.set_edited(self.meta.get(song.fid).get("edited", "") if song and self.edited(song) else "")
         panel.color = self.accent
         panel.adjustSize()
         at = self.fxbtn.mapToGlobal(QPoint(self.fxbtn.width() // 2, 0))
@@ -1606,6 +2293,129 @@ class Window(QWidget):
             self.load_media(self.current, self.position() * self.media_tempo, self.playing(), live=True)
             if FX.is_plain(self.fx):
                 self.hide_status()
+
+    def fx_song(self):
+        """The song the sound panel acts on: the one playing, else the selected one."""
+        return next((i for i in self.items if i.path == self.current and is_audio(i.path)), None) or \
+            next((i for i in self.selected() if is_audio(i.path)), None)
+
+    def edited(self, item):
+        """True when this song is an edited version and its original is still kept."""
+        h = self.meta.get(item.fid).get("original") if item else None
+        return bool(h and os.path.exists(h.get("backup", "")))
+
+    def replace_fx(self):
+        if FX.is_plain(self.fx):
+            return self.say("Pick an effect first, then replace the song with it.")
+        item = self.fx_song()
+        if not item:
+            return self.say("Play or select a song first.")
+        name = FX.name_of(self.fx)
+        again = " It's already an edited version: the very first original is the one kept." if self.edited(item) else ""
+        if QMessageBox.question(self, "Stash", f"Replace “{self.title(item)}” with the {name} version?\n\n"
+                                "The original is kept, so you can put it back any time with Revert to original "
+                                f"(in this panel, the right-click menu or Song info).{again}") != QMessageBox.Yes:
+            return
+        if self.fx_panel:
+            self.fx_panel.hide()
+        self.replacing = (item.path, name, dict(self.fx))
+        self.say(f"Making the {name} version of {self.title(item)}…", 0)
+        self.pool.start(FX.ReplaceJob(item.path, self.fx, self.sig), 2)
+
+    def on_replaced(self, orig, made, problem):
+        path, name, fx = getattr(self, "replacing", None) or (None, "", {})
+        self.replacing = None
+        if problem or not made or path != orig:
+            return self.say("Couldn't replace the song. " + problem, 12000)
+        if not os.path.exists(orig):
+            return self.say("The song moved while its new version was being made, so nothing was replaced.", 12000)
+        old_fid = M.file_id(orig)
+        info = dict(self.meta.get(old_fid))
+        history = dict(info.get("original") or {})
+        keep_first = bool(history) and os.path.exists(history.get("backup", ""))
+        fav = self.lib.is_fav(orig)
+        resume = (self.position() * self.media_tempo, self.playing()) if self.current == orig else None
+        folder, stem = Path(orig).parent, Path(orig).stem
+        target = Path(orig) if orig.lower().endswith(".mp3") else L.Library.free_path(folder, stem + ".mp3")
+        done = []
+
+        def go():
+            if keep_first:  # the true original is already safe: this in-between version can go
+                if not QFile(orig).moveToTrash():
+                    raise PermissionError("Windows wouldn't recycle the previous edit")
+            else:
+                store = FX.ORIGINALS / f"{int(time.time())}-{old_fid}"
+                store.mkdir(parents=True, exist_ok=True)
+                backup = store / os.path.basename(orig)
+                shutil.move(orig, backup)
+                history.update({"backup": str(backup), "name": os.path.basename(orig), "when": time.time(),
+                                "edits": []})
+            shutil.move(made, target)
+            done.append(True)
+        self.attempt(go, [orig])
+        if not done:
+            return
+        history["edits"] = history.get("edits", []) + [{"name": name, "fx": fx}]
+        label = " + ".join(e["name"] for e in history["edits"])
+        new_fid = M.file_id(str(target))
+        with self.meta.lock:
+            self.meta.data.pop(old_fid, None)
+            self.meta.data[new_fid] = {**info, "original": history, "edited": label}
+        self.meta.save()
+        if fav and str(target) != orig:
+            self.lib.toggle_fav(str(target))
+        # the effect is in the song now: listening through it again would double it
+        self.on_fx_changed(FX.PLAIN)
+        if self.fx_panel:
+            self.fx_panel.set_fx(self.fx, FX.name_of(self.fx))
+        self.say(f"Replaced with the {name} version. Revert to original puts it back.", 9000)
+        if resume:
+            self.after_scan = lambda: self.play(next((i for i in self.items if i.path == str(target)), None),
+                                                resume[0] * (1 / max(0.01, FX.tempo(fx))), resume[1])
+
+    def revert_fx(self, item):
+        if not item:
+            return self.say("Play or select a song first.")
+        info = dict(self.meta.get(item.fid))
+        history = info.get("original") or {}
+        backup = history.get("backup", "")
+        if not os.path.exists(backup):
+            return self.say("There's no kept original for this song.")
+        if QMessageBox.question(self, "Stash", f"Put back the original “{self.title(item)}”?\n\nThe edited version "
+                                f"({info.get('edited', 'edited')}) goes to the Recycle Bin.") != QMessageBox.Yes:
+            return
+        folder = Path(item.path).parent
+        dest = folder / history.get("name", os.path.basename(backup))
+        resume = (self.position() * self.media_tempo, self.playing()) if self.current == item.path else None
+        done = []
+
+        def go():
+            if not QFile(item.path).moveToTrash():
+                raise PermissionError("Windows wouldn't recycle the edited version")
+            target = dest if not dest.exists() else L.Library.free_path(folder, dest.name)
+            shutil.move(backup, target)
+            done.append(target)
+            try:
+                os.rmdir(os.path.dirname(backup))
+            except OSError:
+                pass
+        self.attempt(go, [item.path])
+        if not done:
+            return
+        restored = {k: v for k, v in info.items() if k not in ("original", "edited")}
+        with self.meta.lock:
+            self.meta.data.pop(item.fid, None)
+            self.meta.data[M.file_id(str(done[0]))] = restored
+        self.meta.save()
+        if self.lib.is_fav(item.path) and str(done[0]) != item.path:
+            self.lib.toggle_fav(item.path)
+            self.lib.toggle_fav(str(done[0]))
+        if self.fx_panel:
+            self.fx_panel.set_edited("")
+        self.say(f"Put back the original {self.title(item)}.", 8000)
+        if resume:
+            self.after_scan = lambda: self.play(next((i for i in self.items if i.path == str(done[0])), None),
+                                                resume[0], resume[1])
 
     def save_fx_copy(self):
         if FX.is_plain(self.fx):
@@ -1660,6 +2470,8 @@ class Window(QWidget):
         self.list.viewport().update()
         if on:
             self.last_active, self.remote_app = "local", None
+            if hasattr(self, "previewer"):
+                self.previewer.stop()  # a song from the library takes over from a preview
             if self.lib.settings.get("pause_others", True):
                 for t in self.heard:
                     if t.playing:
@@ -1707,12 +2519,16 @@ class Window(QWidget):
         self.player.setMuted(self.muted)
         self.mute.glyph = ui.MUTED if self.muted else ui.VOLUME
         self.mute.update()
+        if hasattr(self, "previewer"):
+            self.previewer.set_volume(self.player.volume(), self.muted)
 
     def set_volume(self, v):
         if self.muted:
             self.toggle_mute()
         self.player.setVolume(v)
         self.lib.settings["volume"] = v
+        if hasattr(self, "previewer"):
+            self.previewer.set_volume(v, self.muted)
 
     # ---- listening now ---------------------------------------------------
     def on_heard(self, tracks):
@@ -1816,6 +2632,93 @@ class Window(QWidget):
         self.show_heard()
         self.say(f"Player now controls {t.app}", 2000)
 
+    # ---- album and artist pages ------------------------------------------
+    def bar_song(self):
+        """(title, artist, album) of the song the player bar shows, or None."""
+        r = self.remote()
+        if r:
+            title, artist = r.title, r.artist
+            if r.browser and " - " in title and (not artist or M.norm(artist) in M.norm(title)):
+                artist, title = title.split(" - ", 1)  # "Artist - Title" uploaded by the artist's channel
+            return title, artist, r.album
+        item = next((i for i in self.items if i.path == self.current), None)
+        if item and is_audio(item.path):
+            return self.title(item), self.artist(item), self.meta.get(item.fid).get("album", "")
+        return None
+
+    def bar_clicked(self):
+        song = self.bar_song()
+        if not song:
+            return
+        title, artist, album = song
+        if self.bar_target == "artist":
+            if not artist:
+                return self.say("No artist is known for this song. Use Song info to add one.")
+            self.open_page("artist", fresh=True, name=artist, title=title)
+        else:
+            self.open_page("album", fresh=True, title=title, artist=artist, album=album)
+
+    def open_page(self, kind, fresh=False, **args):
+        if fresh:
+            self.history = []
+        self.history.append((kind, args))
+        self.load_page()
+
+    def load_page(self):
+        kind, args = self.history[-1]
+        guess = args.get("name") if kind == "artist" else (args.get("album") or args.get("title"))
+        self.browse.loading(kind, guess or "", len(self.history) > 1)
+        self.pages.setCurrentIndex(1)
+        job = browse.Load((kind, args))
+        job.done.connect(self.on_page)
+        job.finished.connect(lambda: self.page_jobs.remove(job))
+        self.page_jobs.append(job)
+        job.start()
+
+    def on_page(self, request, page, problem):
+        if not self.history or self.history[-1] != request:
+            return  # moved on while it loaded
+        if page is None:
+            return self.browse.failed(problem)
+        self.browse.show_page(page, len(self.history) > 1)
+
+    def browse_back(self):
+        if self.history:
+            self.history.pop()
+        if self.history:
+            self.load_page()
+        else:
+            self.close_browse()
+
+    def close_browse(self):
+        if not hasattr(self, "pages"):
+            return  # still building the window
+        self.history = []
+        if self.pages.currentIndex() == 1:
+            self.pages.setCurrentIndex(0)
+
+    def in_library(self, h):
+        return self.owned(listening.Track(app="Deezer", title=h["title"], artist=h["artist"], album=h.get("album", ""),
+                                          duration=h.get("duration", 0), playing=False))
+
+    def browse_act(self, h):
+        item = self.in_library(h)
+        if item:
+            return self.play(item)
+        self.preview_web = False
+        self.previewer.toggle(h)  # not in the library: hear it first (its row has a download button)
+
+    def browse_get_all(self, hits):
+        for h in hits:
+            self.queue_download(lambda h=h: WS.Get(h, self.lib), h["title"], preview.key(h),
+                                check=lambda h=h: bool(self.in_library(h)))
+
+    def toggle_remote(self, t):
+        """A song in the sidebar was double-clicked: play / pause it there."""
+        if self.remote_key != t.key or self.remote() is None:
+            self.pick_remote(t)
+        self.toggle()
+
     def show_remote(self, t):
         self.remote_shown = (t.key, len(t.cover))
         self.now.setText(self.now.fontMetrics().elidedText(t.title, Qt.ElideRight, 194))
@@ -1864,11 +2767,19 @@ class Window(QWidget):
         title, artist = M.norm(t.title), M.norm(t.artist)
         if not title:
             return None
+        # Runs every second while another player plays, so each song's normalised names are kept and only
+        # worked out again when its info changes (Meta hands out a new dict on every change).
+        memo = self.__dict__.setdefault("owned_memo", {})
         for i in self.items:
-            if i.linked or not is_audio(i.path):
+            m, got = self.meta.get(i.fid), memo.get(i.path)
+            if got is None or got[0] is not i or (got[1] is not m and (m or got[1])):
+                song = not i.linked and is_audio(i.path)
+                got = memo[i.path] = (i, m, song) + ((M.norm(self.title(i)), M.norm(self.artist(i)), M.norm(i.title),
+                                                       M.norm(i.name)) if song else ())
+            if not got[2]:
                 continue
-            mine, by = M.norm(self.title(i)), M.norm(self.artist(i))
-            if t.browser and title in (M.norm(i.title), M.norm(i.name), f"{by} {mine}".strip()):
+            mine, by = got[3], got[4]
+            if t.browser and title in (got[5], got[6], f"{by} {mine}".strip()):
                 return i
             if mine == title and artist and by and (by in artist or artist in by):
                 return i
@@ -1943,7 +2854,14 @@ class Window(QWidget):
         t = self.search.text().strip().lower()
         return t.startswith(("http://", "https://", "spotify:", "www."))
 
+    def place_clear(self):
+        """The search box's clear button sits inside its right end."""
+        b, s = self.search_clear, self.search
+        b.setGeometry(s.width() - 28 - 9, (s.height() - 28) // 2, 28, 28)
+
     def on_text(self, *_):
+        if self.search.text():
+            self.close_browse()
         url = self.is_url()
         if url and not self.getbar.isVisible():
             self.fill_getcat()
@@ -1971,11 +2889,10 @@ class Window(QWidget):
         except ValueError as e:
             return self.say(str(e))
         url = self.search.text().strip()
-        job = Download("https://" + url if url.startswith("www.") else url, self.as_video.isChecked(), cat, self.lib)
-        job.finished_ok.connect(self.on_downloaded)
-        job.failed.connect(lambda m: self.say("Download failed: " + m, 15000))
+        url = "https://" + url if url.startswith("www.") else url
+        video = self.as_video.isChecked()
         self.search.clear()
-        self.run_job(job)
+        self.queue_download(lambda: Download(url, video, cat, self.lib), url.split("//")[-1][:60])
 
     def on_downloaded(self, path, extra):
         if extra:
@@ -2102,14 +3019,18 @@ class Window(QWidget):
         if not rows:
             return
         linked = any(i.linked for i in rows)
-        m = QMenu(self)
-        m.addAction("Play / pause", lambda: self.play(rows[0]))
-        m.addAction("Copy file\tCtrl+C", self.copy_files)
-        m.addAction("Copy path\tCtrl+Shift+C", self.copy_path)
-        m.addAction("Show in Explorer\tCtrl+Enter", lambda: self.reveal(rows[0].path))
-        m.addAction("Favourite / unfavourite\tCtrl+D", self.favourite)
+        m = ui.Menu(self)
+        now = self.current == rows[0].path and self.playing()
+        m.add("Pause" if now else "Play", lambda: self.play(rows[0]), ui.PAUSE if now else ui.PLAY)
+        fav = all(self.lib.is_fav(i.path) for i in rows)
+        m.add("Remove from favourites" if fav else "Add to favourites", self.favourite,
+              chr(0xE735) if fav else chr(0xE734), "Ctrl+D")
         m.addSeparator()
-        sub = m.addMenu("Copy into library" if linked else "Move to")
+        m.add("Copy file", self.copy_files, chr(0xE8C8), "Ctrl+C")
+        m.add("Copy path", self.copy_path, chr(0xE71B), "Ctrl+Shift+C")
+        m.add("Show in Explorer", lambda: self.reveal(rows[0].path), chr(0xE838), "Ctrl+Enter")
+        m.addSeparator()
+        sub = m.sub("Copy into library" if linked else "Move to", chr(0xE8DE))
         audio = all(os.path.splitext(i.path)[1].lower() in L.AUDIO for i in rows)
         first = rows[0].kind
         for kind in [first] + [k for k in (["Songs", "SFX"] if audio else L.KINDS) if k != first]:
@@ -2120,16 +3041,22 @@ class Window(QWidget):
             ks.addSeparator()
             ks.addAction("New folder…", lambda k=kind: self.move_to(rows, k))
         if not linked:
-            also = m.addMenu("Also put in (link)")
+            also = m.sub("Also put in (link)", chr(0xE71B))
             for kind in [first] + [k for k in (["Songs", "SFX"] if audio else L.KINDS) if k != first]:
                 ks = also.addMenu(kind)
                 for c in self.lib.categories(kind):
                     label = "      " * c.count("/") + c.split("/")[-1]
                     ks.addAction(label.replace("&", "&&"), lambda k=kind, c=c: self.link_to(rows, k, c))
-        m.addAction("Rename\tF2", self.rename).setEnabled(len(rows) == 1)
+        m.addSeparator()
+        m.add("Rename", self.rename, chr(0xE8AC), "F2").setEnabled(len(rows) == 1)
         if is_audio(rows[0].path) and len(rows) == 1:
-            m.addAction("Find song info…", self.find_info)
-        m.addAction("Delete (Recycle Bin)\tDel", self.recycle)
+            m.add("Song info…", self.find_info, chr(0xE946))
+            if self.edited(rows[0]):
+                m.add(f"Revert to original (undo {self.meta.get(rows[0].fid).get('edited', 'edit')})",
+                      lambda: self.revert_fx(rows[0]), chr(0xE7A7))
+        m.addSeparator()
+        m.add("Delete" if len(rows) == 1 else f"Delete {len(rows)} items", self.recycle, chr(0xE74D), "Del",
+              danger=True)
         m.exec_(self.list.viewport().mapToGlobal(pos))
 
     def link_to(self, rows, kind, category):
@@ -2156,27 +3083,27 @@ class Window(QWidget):
         it = self.rail.itemAt(pos)
         key = it.data(RailRow.KEY) if it else None
         how, what = key if key else ("", None)
-        m = QMenu(self)
+        m = ui.Menu(self)
         if how == "cat":
             kind, cat = what
-            name = cat.split("/")[-1].replace("&", "&&")
-            m.addAction(f"New folder inside {name}…", lambda: self.new_folder(kind, cat))
+            name = cat.split("/")[-1]
+            m.add(f"New folder inside {name}…", lambda: self.new_folder(kind, cat), chr(0xE8F4))
             if cat != L.UNSORTED:
-                m.addAction("Rename…", lambda: self.rename_folder(kind, cat))
-            m.addAction("Show in Explorer", lambda: os.startfile(str(self.lib.folder(kind, cat))))
-            m.addAction("Hide from sidebar", lambda: self.hide(key))
+                m.add("Rename…", lambda: self.rename_folder(kind, cat), chr(0xE8AC))
+            m.add("Show in Explorer", lambda: os.startfile(str(self.lib.folder(kind, cat))), chr(0xE838))
+            m.add("Hide from sidebar", lambda: self.hide_entry(key), chr(0xED1A))
             if cat != L.UNSORTED:
                 m.addSeparator()
-                m.addAction("Delete folder…", lambda: self.delete_folder(kind, cat))
+                m.add("Delete folder…", lambda: self.delete_folder(kind, cat), chr(0xE74D), danger=True)
         elif how == "kind":
-            m.addAction(f"New folder in {ui.KIND_NAME.get(what, what)}…", lambda: self.new_folder(what, ""))
-            m.addAction("Show in Explorer", lambda: os.startfile(str(L.ROOT / what)))
-            m.addAction("Hide from sidebar", lambda: self.hide(key))
+            m.add(f"New folder in {ui.KIND_NAME.get(what, what)}…", lambda: self.new_folder(what, ""), chr(0xE8F4))
+            m.add("Show in Explorer", lambda: os.startfile(str(L.ROOT / what)), chr(0xE838))
+            m.add("Hide from sidebar", lambda: self.hide_entry(key), chr(0xED1A))
         elif how == "link":
-            m.addAction("Show in Explorer", lambda: os.startfile(what))
-            m.addAction("Hide from sidebar", lambda: self.hide(key))
+            m.add("Show in Explorer", lambda: os.startfile(what), chr(0xE838))
+            m.add("Hide from sidebar", lambda: self.hide_entry(key), chr(0xED1A))
         else:
-            m.addAction("New folder in Songs…", lambda: self.new_folder("Songs", ""))
+            m.add("New folder in Songs…", lambda: self.new_folder("Songs", ""), chr(0xE8F4))
         self.add_unhide_menu(m)
         m.exec_(self.rail.viewport().mapToGlobal(pos))
 
@@ -2221,7 +3148,7 @@ class Window(QWidget):
             return f"{ui.KIND_NAME.get(kind, kind)} › {cat.replace('/', ' › ')}"
         return f"{Path(rest).name} folder"
 
-    def hide(self, key):
+    def hide_entry(self, key):
         entry = self.hide_id(key)
         if entry not in self.hidden_list():
             self.hidden_list().append(entry)
@@ -2250,7 +3177,8 @@ class Window(QWidget):
         if not hidden:
             return
         m.addSeparator()
-        sub = m.addMenu(f"Show hidden ({len(hidden)})")
+        sub = m.sub(f"Show hidden ({len(hidden)})", chr(0xE7B3)) if isinstance(m, ui.Menu) else \
+            m.addMenu(f"Show hidden ({len(hidden)})")
         for e in hidden:
             sub.addAction(self.hidden_name(e).replace("&", "&&"), lambda e=e: self.unhide(e))
         if len(hidden) > 1:
@@ -2403,6 +3331,15 @@ class Window(QWidget):
 
     # ---- events ----------------------------------------------------------
     def eventFilter(self, obj, e):
+        if e.type() in (QEvent.MouseButtonDblClick, QEvent.MouseButtonRelease) \
+                and obj in getattr(self, "bar_labels", ()) and e.button() == Qt.LeftButton:
+            if e.type() == QEvent.MouseButtonDblClick:
+                self.bar_click.stop()
+                self.toggle()
+            else:  # wait out the double-click time, so a double-click doesn't also open a page
+                self.bar_target = "artist" if obj is self.nowsub else "album"
+                self.bar_click.start()
+            return True
         if e.type() == QEvent.Resize and obj is self.list:
             self.empty.resize(self.list.size())
             self.header.update()
@@ -2412,20 +3349,30 @@ class Window(QWidget):
             return self.rail_drag(e)
         if obj is self.search and e.type() in (QEvent.FocusIn, QEvent.FocusOut):
             self.ring.setBlurRadius(38 if e.type() == QEvent.FocusIn else 0)
+        if obj is self.search and e.type() == QEvent.Resize:
+            self.place_clear()
         if e.type() != QEvent.KeyPress:
             return super().eventFilter(obj, e)
         key, ctrl, shift = e.key(), bool(e.modifiers() & Qt.ControlModifier), bool(e.modifiers() & Qt.ShiftModifier)
         rows = self.selected()
         typing = obj is self.search
         if key in (Qt.Key_Return, Qt.Key_Enter):
+            # Enter never plays anything: in the search box it downloads a pasted link or looks online
             if typing and self.is_url():
                 self.start_download()
-            elif rows:
-                self.reveal(rows[0].path) if ctrl else self.play(rows[0])
+            elif ctrl and rows:
+                self.reveal(rows[0].path)
+            elif typing and self.webhint.isVisible():
+                self.update_web(force=True)
         elif key == Qt.Key_Escape:
-            self.search.clear() if self.search.text() else self.close()
+            if self.pages.currentIndex() == 1 and not self.search.text():
+                self.browse_back()
+            else:
+                # Esc only ever puts Stash away, even when closing the window is set to quit
+                self.search.clear() if self.search.text() else \
+                    (self.close() if self.close_action() == "tray" else self.showMinimized())
         elif typing and key in (Qt.Key_Down, Qt.Key_Up, Qt.Key_PageDown, Qt.Key_PageUp):
-            QApplication.sendEvent(self.list, e)
+            QApplication.sendEvent(self.list if self.list.isVisible() else self.web, e)
         elif ctrl and key == Qt.Key_C and not (typing and self.search.hasSelectedText()):
             self.copy_path() if shift else self.copy_files()
         elif ctrl and key == Qt.Key_D:
@@ -2468,6 +3415,27 @@ class Window(QWidget):
                 self.list.viewport().setCursor(Qt.PointingHandCursor if over else Qt.ArrowCursor)
                 self.list.viewport().update()
             plain = e.modifiers() == Qt.NoModifier
+            # Ctrl+click toggles on press, which would unselect the song you're about to Ctrl+drag. Wait and see:
+            # a drag takes the selection along, a plain Ctrl+click still toggles on release.
+            sel = self.list.selectionModel()
+            if e.type() == QEvent.MouseButtonPress:
+                self.ctrl_press = None
+                if e.button() == Qt.LeftButton and e.modifiers() == Qt.ControlModifier and index.isValid() \
+                        and sel.isSelected(index):
+                    self.ctrl_press = (e.pos(), index)
+                    return True
+            elif getattr(self, "ctrl_press", None):
+                pos, pressed = self.ctrl_press
+                if e.type() == QEvent.MouseMove and e.buttons() & Qt.LeftButton:
+                    if (e.pos() - pos).manhattanLength() >= QApplication.startDragDistance():
+                        self.ctrl_press = None
+                        self.list.startDrag(Qt.CopyAction | Qt.LinkAction)
+                    return True
+                if e.type() == QEvent.MouseButtonRelease:
+                    self.ctrl_press = None
+                    sel.select(pressed, sel.Toggle)
+                    sel.setCurrentIndex(pressed, sel.NoUpdate)
+                    return True
             if e.type() == QEvent.MouseButtonPress:
                 self.press = (e.pos(), index.row()) if over and plain and e.button() == Qt.LeftButton else None
             elif e.type() == QEvent.MouseButtonRelease and self.press:
@@ -2535,7 +3503,34 @@ class Window(QWidget):
         super().showEvent(e)
         self.listener.active = True
 
+    def close_action(self):
+        got = self.lib.settings.get("close_action", "tray")
+        return got if got in {k for _, k in CLOSE_CHOICES} else "tray"
+
+    def quit_app(self):
+        """Close Stash completely (the tray's Quit, or closing the window when that's the setting)."""
+        busy = len(getattr(self, "dl_running", {})) + len(getattr(self, "dl_queue", []))
+        if busy and QMessageBox.question(
+                self, "Stash", f"{busy} download{'s are' if busy > 1 else ' is'} still going. Quit anyway?\n\n"
+                "They'll stop, and you can start them again later.") != QMessageBox.Yes:
+            return False
+        self.lib.save_settings()
+        self.meta.save()
+        if getattr(self, "tray", None):
+            self.tray.hide()
+        os._exit(0)  # don't hang on a download thread that is mid-transfer
+
     def closeEvent(self, e):
+        how = self.close_action()
+        if how == "quit":
+            e.ignore()
+            self.quit_app()
+            return
+        if how == "minimise":
+            e.ignore()
+            self.lib.save_settings()
+            self.showMinimized()  # keeps playing, like any music app
+            return
         self.listener.active = False
         self.player.pause()
         self.lib.save_settings()
@@ -2746,9 +3741,140 @@ def log_error(*error):
         f.write(time.strftime("%Y-%m-%d %H:%M:%S") + chr(10) + "".join(traceback.format_exception(*error)))
 
 
+APP_ID = "Stash.Library"
+CLOSE_CHOICES = [("Hide in the tray", "tray"), ("Minimise to the taskbar", "minimise"), ("Quit Stash", "quit")]
+
+
+def launch_command():
+    """How Windows should start Stash again (pinned taskbar button, jump list): the windowless Python, this file."""
+    exe = Path(sys.executable)
+    quiet = exe.with_name("pythonw.exe")
+    return f'"{quiet if quiet.exists() else exe}" "{Path(__file__).resolve()}"'
+
+
+def taskbar_identity(widget):
+    """Tell the taskbar this window is Stash, not Python.
+
+    Without this, right-clicking the taskbar button says "Python" with Python's icon, and pinning it pins
+    pythonw.exe (which opens nothing). These per-window properties give the button Stash's name and icon, and make a
+    pinned button start stash.pyw. Plain ctypes, so it works without pywin32."""
+    from ctypes import wintypes, POINTER, byref, c_void_p, c_ulong, c_ushort, Structure, Union, HRESULT, WINFUNCTYPE
+
+    class GUID(Structure):
+        _fields_ = [("a", c_ulong), ("b", c_ushort), ("c", c_ushort), ("d", ctypes.c_ubyte * 8)]
+
+    class PROPERTYKEY(Structure):
+        _fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
+
+    class _Value(Union):
+        _fields_ = [("pwszVal", wintypes.LPWSTR), ("raw", ctypes.c_ulonglong * 2)]
+
+    class PROPVARIANT(Structure):
+        _fields_ = [("vt", c_ushort), ("r1", c_ushort), ("r2", c_ushort), ("r3", c_ushort), ("value", _Value)]
+
+    def guid(text):
+        g = GUID()
+        ctypes.oledll.ole32.CLSIDFromString(text, byref(g))
+        return g
+
+    fmtid = guid("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}")  # System.AppUserModel.*
+    iid = guid("{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}")  # IPropertyStore
+    store = c_void_p()
+    shell = ctypes.windll.shell32
+    shell.SHGetPropertyStoreForWindow.argtypes = [wintypes.HWND, POINTER(GUID), POINTER(c_void_p)]
+    shell.SHGetPropertyStoreForWindow.restype = HRESULT
+    shell.SHGetPropertyStoreForWindow(int(widget.winId()), byref(iid), byref(store))
+    vtable = ctypes.cast(ctypes.cast(store, POINTER(c_void_p))[0], POINTER(c_void_p))
+    set_value = WINFUNCTYPE(HRESULT, c_void_p, POINTER(PROPERTYKEY), POINTER(PROPVARIANT))(vtable[6])
+    commit = WINFUNCTYPE(HRESULT, c_void_p)(vtable[7])
+    release = WINFUNCTYPE(c_ulong, c_void_p)(vtable[2])
+    icon = Path(__file__).resolve().with_name("stash.ico")
+    try:
+        # the ID goes last: the relaunch details have to be in place when Windows reads it
+        for pid, text in ((2, launch_command()), (3, f"{icon},0"), (4, "Stash"), (5, APP_ID)):
+            v = PROPVARIANT()
+            v.vt = 31  # VT_LPWSTR
+            v.value.pwszVal = text
+            set_value(store, byref(PROPERTYKEY(fmtid, pid)), byref(v))
+        commit(store)
+    finally:
+        release(store)
+
+
+def stamp_shortcuts():
+    """Give Stash's own shortcuts (Desktop, Start menu, the folder next to the app) Stash's taskbar ID.
+
+    A shortcut without it starts Stash on a second taskbar button instead of the pinned one, and Windows can't tie
+    the two together. Only shortcuts that open this stash.pyw are touched. Plain ctypes COM, no pywin32 needed."""
+    from ctypes import wintypes, POINTER, byref, c_void_p, c_ulong, c_ushort, c_int, Structure, Union, HRESULT, \
+        WINFUNCTYPE
+
+    class GUID(Structure):
+        _fields_ = [("a", c_ulong), ("b", c_ushort), ("c", c_ushort), ("d", ctypes.c_ubyte * 8)]
+
+    class PROPERTYKEY(Structure):
+        _fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
+
+    class _Value(Union):
+        _fields_ = [("pwszVal", wintypes.LPWSTR), ("raw", ctypes.c_ulonglong * 2)]
+
+    class PROPVARIANT(Structure):
+        _fields_ = [("vt", c_ushort), ("r1", c_ushort), ("r2", c_ushort), ("r3", c_ushort), ("value", _Value)]
+
+    def guid(text):
+        g = GUID()
+        ctypes.oledll.ole32.CLSIDFromString(text, byref(g))
+        return g
+
+    def method(obj, n, *args):
+        vtable = ctypes.cast(ctypes.cast(obj, POINTER(c_void_p))[0], POINTER(c_void_p))
+        return WINFUNCTYPE(HRESULT, c_void_p, *args)(vtable[n])
+
+    me = str(Path(__file__).resolve()).lower()
+    places = [Path(__file__).resolve().parent.parent, Path.home() / "Desktop", Path.home() / "OneDrive" / "Desktop",
+              Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs"]
+    key = PROPERTYKEY(guid("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}"), 5)  # System.AppUserModel.ID
+    ole = ctypes.oledll.ole32
+    ole.CoInitialize(None)
+    for lnk in places:
+        lnk = lnk / "Stash.lnk"
+        if not lnk.is_file():
+            continue
+        link, persist, props = c_void_p(), c_void_p(), c_void_p()
+        try:
+            ole.CoCreateInstance(byref(guid("{00021401-0000-0000-C000-000000000046}")), None, 1,
+                                 byref(guid("{000214F9-0000-0000-C000-000000000046}")), byref(link))  # IShellLinkW
+            method(link, 0, POINTER(GUID), POINTER(c_void_p))(
+                link, byref(guid("{0000010b-0000-0000-C000-000000000046}")), byref(persist))  # IPersistFile
+            method(persist, 5, wintypes.LPCWSTR, wintypes.DWORD)(persist, str(lnk), 2)  # Load, read/write
+            args = ctypes.create_unicode_buffer(2048)
+            method(link, 10, wintypes.LPWSTR, c_int)(link, args, 2048)  # GetArguments
+            if me not in args.value.lower():
+                continue  # someone else's "Stash"
+            method(link, 0, POINTER(GUID), POINTER(c_void_p))(
+                link, byref(guid("{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}")), byref(props))  # IPropertyStore
+            have = PROPVARIANT()
+            method(props, 5, POINTER(PROPERTYKEY), POINTER(PROPVARIANT))(props, byref(key), byref(have))
+            if have.vt == 31 and have.value.pwszVal == APP_ID:
+                continue  # already right (the value is small and stays allocated; not worth freeing)
+            v = PROPVARIANT()
+            v.vt = 31
+            v.value.pwszVal = APP_ID
+            method(props, 6, POINTER(PROPERTYKEY), POINTER(PROPVARIANT))(props, byref(key), byref(v))
+            method(props, 7)(props)  # Commit
+            method(persist, 6, wintypes.LPCWSTR, wintypes.BOOL)(persist, None, True)  # Save in place
+        except OSError:
+            pass  # a locked or odd shortcut: leave it
+        finally:
+            for obj in (props, persist, link):
+                if obj:
+                    WINFUNCTYPE(c_ulong, c_void_p)(ctypes.cast(ctypes.cast(obj, POINTER(c_void_p))[0],
+                                                               POINTER(c_void_p))[2])(obj)
+
+
 def main():
     sys.excepthook = log_error
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Stash.Library")
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     sock = QLocalSocket()
@@ -2771,6 +3897,17 @@ def main():
     lib = L.Library()
     win = Window(lib)
     win.server = server
+    try:
+        taskbar_identity(win)
+    except Exception:
+        log_error(*sys.exc_info())  # cosmetic: Stash still works, the taskbar just says Python
+
+    def stamp():
+        try:
+            stamp_shortcuts()
+        except Exception:
+            log_error(*sys.exc_info())
+    QTimer.singleShot(3000, stamp)  # after the window is up: it's a few file reads
 
     def incoming():
         server.nextPendingConnection().close()
@@ -2795,11 +3932,7 @@ def main():
     menu.addAction("Settings…", lambda: (win.summon(), win.open_settings()))
     menu.addSeparator()
 
-    def leave():
-        lib.save_settings()
-        tray.hide()
-        os._exit(0)  # don't hang on a download thread that is mid-transfer
-    menu.addAction("Quit", leave)
+    menu.addAction("Quit", win.quit_app)
     tray.setContextMenu(menu)
     tray.activated.connect(lambda r: win.summon() if r == QSystemTrayIcon.Trigger else None)
     tray.show()

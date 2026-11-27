@@ -4,12 +4,14 @@ import math
 import os
 import random
 import time
+import unicodedata
 
-from PyQt5.QtCore import QEasingCurve, QPointF, QRect, QRectF, QSize, Qt, QVariantAnimation, pyqtSignal
-from PyQt5.QtGui import (QBrush, QColor, QFont, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
-                         QRadialGradient)
-from PyQt5.QtWidgets import (QAbstractButton, QComboBox, QFrame, QListView, QPushButton, QProxyStyle, QSizePolicy, QSlider, QStyle, QStyledItemDelegate,
-                             QWidget)
+from PyQt5.QtCore import QEasingCurve, QEvent, QObject, QPointF, QRect, QRectF, QSize, Qt, QVariantAnimation, pyqtSignal
+from PyQt5.QtGui import (QBrush, QColor, QFont, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+                         QRadialGradient, QRawFont, QStaticText, QTransform)
+from PyQt5.QtWidgets import (QAbstractButton, QComboBox, QFrame, QListView, QMenu, QPushButton, QProxyStyle, QSizePolicy, QSlider, QStyle, QStyledItemDelegate,
+                             QToolTip, QWidget)
+from PyQt5.QtWidgets import QGraphicsDropShadowEffect, QGraphicsEffect
 
 import library as L
 
@@ -34,6 +36,7 @@ KIND_ICON = {"Songs": "", "Videos": "", "SFX": "", "Images": "", "Fi
              "all": "", "recent": "", "fav": "", "link": ""}
 KIND_NAME = {"SFX": "Sound FX"}
 REPEAT_ALL, REPEAT_ONE, SOUND, GEAR = chr(0xE8EE), chr(0xE8ED), chr(0xE9E9), chr(0xE713)
+STOP, TICK, RETRY, GLOBE, CHEVRON = chr(0xE71A), chr(0xE73E), chr(0xE72C), chr(0xE774), chr(0xE76C)
 
 
 def load_fonts():
@@ -65,7 +68,11 @@ CSS = f"""
 QDialog, QMessageBox {{{{ background:{PANEL}; }}}}
 QLineEdit {{{{ background:{RAISED}; border:1px solid transparent; border-radius:8px; padding:7px 10px;
             selection-background-color:#3b5f57; }}}}
-QLineEdit#search {{{{ background:rgba(255,255,255,18); border:1px solid rgba(255,255,255,28); border-radius:22px; padding:11px 18px 11px 44px; font-size:15px; }}}}
+QLineEdit#search {{{{ background:rgba(255,255,255,18); border:1px solid rgba(255,255,255,28); border-radius:22px; padding:11px 44px 11px 44px; font-size:15px; }}}}
+QPushButton#searchclear {{{{ background:transparent; border:none; border-radius:14px; padding:0; color:{DIM};
+                           font-family:'{ICONS}'; font-size:12px; }}}}
+QPushButton#searchclear:hover {{{{ background:rgba(255,255,255,26); color:{TEXT}; }}}}
+QPushButton#searchclear:pressed {{{{ background:rgba(255,255,255,16); }}}}
 QLineEdit:focus {{{{ border-color:#4c525c; }}}}
 QListWidget, QListView {{{{ background:transparent; border:none; outline:none; }}}}
 QDialog QListWidget::item {{{{ padding:6px 8px; border-radius:8px; }}}}
@@ -78,6 +85,10 @@ QPushButton:focus {{{{ border-color:#5b626d; }}}}
 QPushButton:checked {{{{ background:{TEXT}; color:{BG}; }}}}
 QPushButton#primary {{{{ background:{ACCENT}; color:#0c1a16; font-family:'{{SEMI}}'; }}}}
 QPushButton#primary:hover {{{{ background:#9ae6d1; }}}}
+QPushButton#byline {{{{ background:transparent; color:{SOFT}; padding:2px 0; font-size:16px; border-radius:0; }}}}
+QPushButton#byline:hover {{{{ color:{TEXT}; text-decoration:underline; }}}}
+QPushButton#weblink {{{{ background:transparent; color:{SOFT}; padding:4px 12px; }}}}
+QPushButton#weblink:hover {{{{ color:{TEXT}; text-decoration:underline; }}}}
 QPushButton#quiet {{{{ background:transparent; color:{SOFT}; }}}}
 QPushButton#quiet:hover {{{{ background:rgba(228,92,92,46); color:#ffb4ae; }}}}
 QComboBox {{{{ background:rgba(255,255,255,20); border:1px solid rgba(255,255,255,26); border-radius:16px;
@@ -92,6 +103,9 @@ QComboBox QAbstractItemView {{{{ background:{RAISED}; border:1px solid rgba(255,
 QComboBox QAbstractItemView::item {{{{ padding:8px 12px; border-radius:8px; min-height:18px; color:{SOFT}; }}}}
 QComboBox QAbstractItemView::item:hover {{{{ background:rgba(255,255,255,22); color:{TEXT}; }}}}
 QComboBox QAbstractItemView::item:selected {{{{ background:rgba(255,255,255,30); color:{TEXT}; }}}}
+QMenu#fancy {{{{ background:transparent; border:none; padding:8px; }}}}
+QMenu#fancy::item {{{{ padding:8px 30px 8px 40px; }}}}
+QMenu#fancy::separator {{{{ height:9px; }}}}
 QMenu {{{{ background:{RAISED}; border:1px solid {LINE}; padding:6px; }}}}
 QMenu::item {{{{ padding:7px 26px 7px 14px; border-radius:6px; }}}}
 QMenu::item:selected {{{{ background:#343942; }}}}
@@ -153,7 +167,12 @@ def dim():
     return QColor(_TINT["dim"])
 
 
+def accent():
+    return QColor(_TINT.get("accent", QColor(ACCENT)))
+
+
 def set_tint(accent):
+    _TINT["accent"] = QColor(accent)
     white = QColor("#ffffff")
     s, d = mix(white, accent, 0.26), mix(white, accent, 0.34)
     s.setAlpha(222)
@@ -193,15 +212,21 @@ def is_audio(path):
     return os.path.splitext(path)[1].lower() in L.AUDIO
 
 
+_fonts = {}
+
+
 def ui_font(px, weight=QFont.Normal, family=FONT):
-    if family in FACES:
-        family, weight = face(family, weight)
-    f = QFont(family)
-    f.setPixelSize(px)
-    f.setWeight(weight)
-    if family == ICONS:
-        f.setStyleStrategy(QFont.NoSubpixelAntialias)
-    return f
+    # painted widgets ask for the same few fonts on every frame: build each once, hand out copies
+    key = (px, weight, family, HAVE_INTER)
+    f = _fonts.get(key)
+    if f is None:
+        fam, wt = face(family, weight) if family in FACES else (family, weight)
+        f = _fonts[key] = QFont(fam)
+        f.setPixelSize(px)
+        f.setWeight(wt)
+        if fam == ICONS:
+            f.setStyleStrategy(QFont.NoSubpixelAntialias)
+    return QFont(f)
 
 
 def rounded_path(rect, radius):
@@ -210,15 +235,19 @@ def rounded_path(rect, radius):
     return path
 
 
-def rounded(pm, w, h, radius):
-    pm = pm.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-    out = QPixmap(w, h)
+def rounded(pm, w, h, radius, dpr=1.0):
+    """Cover cropped to a rounded w x h. With dpr, made at the screen's real pixel size, so painting never rescales it."""
+    w2, h2 = (w, h) if dpr == 1 else (max(1, round(w * dpr)), max(1, round(h * dpr)))
+    pm = pm.scaled(w2, h2, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+    out = QPixmap(w2, h2)
     out.fill(Qt.transparent)
     p = QPainter(out)
     p.setRenderHint(QPainter.Antialiasing)
-    p.setClipPath(rounded_path(QRect(0, 0, w, h), radius))
-    p.drawPixmap((w - pm.width()) // 2, (h - pm.height()) // 2, pm)
+    p.setClipPath(rounded_path(QRect(0, 0, w2, h2), radius * w2 / w))
+    p.drawPixmap((w2 - pm.width()) // 2, (h2 - pm.height()) // 2, pm)
     p.end()
+    if dpr != 1:
+        out.setDevicePixelRatio(dpr)
     return out
 
 
@@ -365,6 +394,39 @@ def glass(p, rect, radius, fill=14, edge=44):
     p.drawPath(path)
 
 
+class CachedShadow(QGraphicsDropShadowEffect):
+    """A drop shadow that keeps its last result. Qt blurs again every time anything under the widget repaints
+    (each frame of scrolling the list, for the big heading's glow); this only blurs when the widget itself changed."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._key, self._out = None, None
+
+    def draw(self, p):
+        if self.blurRadius() <= 0 and self.offset().isNull():
+            return super().draw(p)
+        pm, at = self.sourcePixmap(Qt.DeviceCoordinates, QGraphicsEffect.PadToEffectiveBoundingRect)
+        if pm.isNull():
+            return
+        key = (pm.toImage(), pm.devicePixelRatioF(), self.color().rgba(), self.blurRadius(), self.offset())
+        if self._key is None or key[1:] != self._key[1:] or key[0] != self._key[0]:
+            out = QPixmap(pm.size())
+            out.setDevicePixelRatio(pm.devicePixelRatioF())
+            out.fill(Qt.transparent)
+            q = QPainter(out)
+            # Qt's own drawing, shifted so the spot it would paint at lands on our pixmap's corner.
+            # (It resets the world transform, so the shift goes in the window / viewport mapping instead.)
+            q.setWindow(QRect(at.x(), at.y(), 1000, 1000))
+            q.setViewport(QRect(0, 0, 1000, 1000))
+            super().draw(q)
+            q.end()
+            self._key, self._out = key, out
+        t = p.worldTransform()
+        p.setWorldTransform(QTransform())
+        p.drawPixmap(at, self._out)
+        p.setWorldTransform(t)
+
+
 class Glass(QFrame):
     def __init__(self, radius=22):
         super().__init__()
@@ -432,8 +494,20 @@ def dark_titlebar(widget):
 PAD, COVER, ROW_H = 12, 44, 62
 
 
+_columns = {}
+
+
 def columns(width, mode):
-    """[(key, label, x, width, right-aligned)] for a given list width."""
+    """[(key, label, x, width, right-aligned)] for a given list width. Asked for by every row painted: remembered."""
+    out = _columns.get((width, mode))
+    if out is None:
+        if len(_columns) > 400:
+            _columns.clear()
+        out = _columns[width, mode] = _layout_columns(width, mode)
+    return out
+
+
+def _layout_columns(width, mode):
     cover_w = 74 if mode == "video" else COVER
     x0 = PAD + cover_w + 14
     if mode == "video":
@@ -500,7 +574,13 @@ class Header(QWidget):
             text = label + (("  ↓" if down else "  ↑") if on else "")
             p.drawText(QRect(x, 0, w - 10 if not right else w, self.height()),
                        Qt.AlignVCenter | (Qt.AlignRight if right else Qt.AlignLeft), text)
-        p.fillRect(PAD, self.height() - 1, self.width() - 2 * PAD, 1, QColor(LINE))
+        # the rule under the titles takes the song's colour like the rest, strongest on the left, fading out
+        c = QColor(getattr(self.win, "accent", None) or accent())
+        g = QLinearGradient(PAD, 0, self.width() - PAD, 0)
+        g.setColorAt(0, alpha(c, 150))
+        g.setColorAt(0.5, alpha(c, 60))
+        g.setColorAt(1, alpha(c, 0))
+        p.fillRect(PAD, self.height() - 1, self.width() - 2 * PAD, 1, QBrush(g))
 
 
 class Row(QStyledItemDelegate):
@@ -526,7 +606,8 @@ class Row(QStyledItemDelegate):
         elif hover:
             p.fillPath(rounded_path(opt.rect.adjusted(2, 2, -3, -2), 14), QColor(255, 255, 255, 16))
         box = self.cover_rect(opt.rect)
-        pm = win.row_cover(item, box.width(), box.height())
+        dpr = p.device().devicePixelRatioF()
+        pm = win.row_cover(item, box.width(), box.height(), dpr)
         if pm:
             p.drawPixmap(box, pm)
         elif is_audio(item.path):
@@ -577,9 +658,35 @@ class Row(QStyledItemDelegate):
             else:
                 p.setFont(ui_font(13))
                 p.setPen((soft() if key in ("artist", "album") else dim()))
-            p.drawText(r, Qt.AlignVCenter | (Qt.AlignRight if right else Qt.AlignLeft),
-                       p.fontMetrics().elidedText(values[key], Qt.ElideRight, r.width()))
+            # Measuring, cutting and laying out text is most of what painting a row costs, so each cell's text is
+            # laid out once (QStaticText) and placed where drawText(rect, AlignVCenter | Left/Right) would put it.
+            ek = (values[key], r.width(), key == "title", dpr)
+            got = _cells.get(ek)
+            if got is None:
+                if len(_cells) > 20000:
+                    _cells.clear()
+                fm = p.fontMetrics()
+                text = fm.elidedText(values[key], Qt.ElideRight, r.width())
+                st = None
+                raw = _raw.get(ek[2:])
+                if raw is None:
+                    raw = _raw[ek[2:]] = QRawFont.fromFont(p.font())
+                # text needing other fonts (emoji, symbols, fancy letters) is placed a hair differently: drawText
+                if all(raw.supportsCharacter(ord(c)) and unicodedata.category(c)[0] not in "MC" for c in text):
+                    st = QStaticText(text)
+                    st.setTextFormat(Qt.PlainText)
+                    st.prepare(QTransform(), p.font())
+                got = _cells[ek] = (st, text, st.size().width() if st else 0, fm.height())
+            st, text, tw, th = got
+            if st is None:
+                p.drawText(r, Qt.AlignVCenter | (Qt.AlignRight if right else Qt.AlignLeft), text)
+            else:
+                p.drawStaticText(QPointF(r.right() + 1 - tw if right else r.left(), r.top() + (ROW_H - th) / 2), st)
         p.restore()
+
+
+_cells = {}  # (text, width, title font?, dpr) -> (laid-out text or None, text cut to fit, width, height), for Row
+_raw = {}  # (title font?, dpr) -> QRawFont: which characters the font itself has
 
 
 class RailRow(QStyledItemDelegate):
@@ -678,6 +785,7 @@ class ListenRow(QWidget):
     get = pyqtSignal(object)
     show_it = pyqtSignal(object)
     pick = pyqtSignal(object)  # clicked the song itself: control it from the player bar
+    toggle = pyqtSignal(object)  # double-clicked it: play / pause
 
     def __init__(self):
         super().__init__()
@@ -697,7 +805,8 @@ class ListenRow(QWidget):
         self.track, self.state, self.text, self.color = track, state, text, color
         tip = {"have": "Already in your library: the tick shows it", "busy": "Downloading",
                "failed": text + " The button tries again"}.get(state, "The button downloads it")
-        self.setToolTip(f"{track.label}" + chr(10) + f"Click to control {track.app} from the player" + chr(10) + tip)
+        self.setToolTip(f"{track.label}" + chr(10) + f"Click to control {track.app} from the player, double-click to "
+                        "play / pause" + chr(10) + tip)
         self.setAccessibleName(f"{track.label}: {tip}")
         self.update()
 
@@ -713,7 +822,15 @@ class ListenRow(QWidget):
     def mouseMoveEvent(self, e):
         self.update()
 
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton and self.track and not self.on_button(e.pos()):
+            self.toggle.emit(self.track)
+            self.ignore_release = True
+
     def mouseReleaseEvent(self, e):
+        if getattr(self, "ignore_release", False):  # the second half of a double-click
+            self.ignore_release = False
+            return
         if e.button() == Qt.LeftButton and self.rect().contains(e.pos()) and self.track:
             if not self.on_button(e.pos()):
                 self.pick.emit(self.track)
@@ -920,6 +1037,7 @@ class Details(QFrame):
     def __init__(self):
         super().__init__()
         self.wash, self.tint, self.color, self.cover, self.beat = None, QColor(PANEL), QColor(ACCENT), None, 0.0
+        self.glows, self.glows_key = None, None
 
     def light(self, wash, tint, color, cover):
         self.wash, self.tint, self.color, self.cover = wash, tint, color, cover
@@ -929,14 +1047,31 @@ class Details(QFrame):
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         glass(p, self.rect(), 22)
-        p.setClipPath(rounded_path(self.rect().adjusted(1, 1, -1, -1), 21))
         if self.cover is not None and self.cover.isVisible():
-            # the cover throws its own light onto the glass around it
+            # the cover throws its own light onto the glass around it, pulsing with the beat
             g = self.cover.geometry()
-            mid = QPointF(g.center())
-            two = partner(self.color)
-            glow_spot(p, mid + QPointF(-g.width() * 0.30, -g.height() * 0.25), 250, two, 120 + 100 * self.beat)
-            glow_spot(p, mid + QPointF(g.width() * 0.25, g.height() * 0.30), 270, self.color, 150 + 105 * self.beat)
+            dpr = self.devicePixelRatioF()
+            key = (self.size(), g, self.color.rgba(), dpr)
+            if key != self.glows_key:
+                # Both glows are drawn once at full strength and then faded with opacity, which comes out the same
+                # as drawing them at the beat's strength: the panel repaints ~30 times a second while music plays.
+                mid, two = QPointF(g.center()), partner(self.color)
+                self.glows = []
+                for at, radius, color in ((mid + QPointF(-g.width() * 0.30, -g.height() * 0.25), 250, two),
+                                          (mid + QPointF(g.width() * 0.25, g.height() * 0.30), 270, self.color)):
+                    pm = QPixmap(round(self.width() * dpr), round(self.height() * dpr))
+                    pm.setDevicePixelRatio(dpr)
+                    pm.fill(Qt.transparent)
+                    q = QPainter(pm)
+                    q.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+                    q.setClipPath(rounded_path(self.rect().adjusted(1, 1, -1, -1), 21))
+                    glow_spot(q, at, radius, color, 255)
+                    q.end()
+                    self.glows.append(pm)
+                self.glows_key = key
+            for pm, strength in zip(self.glows, (120 + 100 * self.beat, 150 + 105 * self.beat)):
+                p.setOpacity(min(255, strength) / 255)
+                p.drawPixmap(0, 0, pm)
 
 
 class _JumpStyle(QProxyStyle):
@@ -1064,6 +1199,8 @@ class FxPanel(QFrame):
     """Pop-up for the listening effects: presets plus the dials behind them."""
     changed = pyqtSignal(dict)
     save = pyqtSignal()
+    replace = pyqtSignal()
+    revert = pyqtSignal()
 
     DIALS = [("speed", "Speed", 50, 160), ("pitch", "Pitch", -12, 12), ("reverb", "Reverb", 0, 100),
              ("bass", "Bass", 0, 100), ("muffle", "Muffle", 0, 100), ("spin", "8D spin", 0, 100)]
@@ -1128,11 +1265,32 @@ class FxPanel(QFrame):
         self.keep.toggled.connect(lambda on: self.dial("follow", not on))
         lay.addWidget(self.keep)
         lay.addSpacing(2)
-        self.save_btn = QPushButton("Save a copy with this sound", objectName="primary")
-        self.save_btn.setCursor(Qt.PointingHandCursor)
-        self.save_btn.setFocusPolicy(Qt.NoFocus)
+        keep = QHBoxLayout()
+        keep.setSpacing(8)
+        self.save_btn = QPushButton("Save as new", objectName="primary")
+        self.save_btn.setToolTip("Save a separate copy with this sound. The song itself stays as it is.")
         self.save_btn.clicked.connect(self.save.emit)
-        lay.addWidget(self.save_btn)
+        self.replace_btn = QPushButton("Replace song")
+        self.replace_btn.setToolTip("Bake this sound into the song itself.\n"
+                                    "The original is kept, so you can put it back any time.")
+        self.replace_btn.clicked.connect(self.replace.emit)
+        for b in (self.save_btn, self.replace_btn):
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFocusPolicy(Qt.NoFocus)
+            keep.addWidget(b, 1)
+        lay.addLayout(keep)
+        self.revert_btn = QPushButton("", objectName="chip")
+        self.revert_btn.setCursor(Qt.PointingHandCursor)
+        self.revert_btn.setFocusPolicy(Qt.NoFocus)
+        self.revert_btn.clicked.connect(self.revert.emit)
+        self.revert_btn.hide()
+        lay.addWidget(self.revert_btn)
+
+    def set_edited(self, what):
+        """what: e.g. "Nightcore" when the playing song is an edited version with its original kept, else ""."""
+        self.revert_btn.setText(f"↺  Revert to original  (now: {what})" if what else "")
+        self.revert_btn.setVisible(bool(what))
+        self.adjustSize()
 
     @staticmethod
     def show_value(key, v):
@@ -1185,3 +1343,476 @@ class FxPanel(QFrame):
         glow_spot(p, QPointF(r.width() * 0.95, r.height()), 240, partner(self.color), 50)
         p.setClipping(False)
         glass(p, self.rect(), 20, fill=6, edge=60)
+
+
+# --------------------------------------------------------------------------- #
+# Right-click menus and search results
+# --------------------------------------------------------------------------- #
+
+class Menu(QMenu):
+    """Rounded menu with an icon per entry and quiet shortcut hints.
+
+    add("Copy file", slot, COPY, "Ctrl+C") / add(..., danger=True) for destructive entries.
+    """
+    def __init__(self, parent=None, title=""):
+        super().__init__(title, parent)
+        self.setObjectName("fancy")
+        self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+
+    def add(self, text, slot, glyph="", shortcut="", danger=False):
+        a = self.addAction(text.replace("&", "&&") + (f"\t{shortcut}" if shortcut else ""), slot)
+        a.setProperty("glyph", glyph)
+        a.setProperty("danger", danger)
+        return a
+
+    def sub(self, text, glyph=""):
+        m = self.addMenu(text.replace("&", "&&"))
+        m.menuAction().setProperty("glyph", glyph)
+        return m
+
+    def addMenu(self, what):
+        """Submenus look the same as their parent."""
+        if isinstance(what, str):
+            m = Menu(self, what)
+            super().addMenu(m)
+            return m
+        return super().addMenu(what)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(2, 2, -2, -2)
+        for n in range(3):  # soft shadow
+            p.fillPath(rounded_path(r.adjusted(-n, -n + 1, n, n + 1), 14 + n), QColor(0, 0, 0, 34 - 10 * n))
+        p.fillPath(rounded_path(r, 14), QColor(24, 26, 32, 250))
+        glass(p, r, 14, fill=8, edge=40)
+        tint, active = accent(), self.activeAction()
+        for a in self.actions():
+            if not a.isVisible():
+                continue
+            g = QRectF(self.actionGeometry(a))
+            if a.isSeparator():
+                p.fillRect(QRectF(g.left() + 10, g.center().y(), g.width() - 20, 1), QColor(255, 255, 255, 22))
+                continue
+            on, danger = a.isEnabled(), bool(a.property("danger"))
+            p.setOpacity(1 if on else 0.38)
+            if a is active and on:
+                if danger:
+                    p.fillPath(rounded_path(g, 9), QColor(228, 92, 92, 52))
+                else:
+                    lit_row(p, g, tint, 9)
+            text, _, keys = a.text().partition("\t")
+            text = text.replace("&&", "\0").replace("&", "").replace("\0", "&")
+            colour = QColor("#ffb4ae") if danger else QColor(TEXT)
+            glyph = a.property("glyph") or ""
+            if glyph:
+                p.setFont(ui_font(14, family=ICONS))
+                p.setPen(colour if danger else (tint if a is active and on else soft()))
+                p.drawText(QRectF(g.left() + 8, g.top(), 24, g.height()), Qt.AlignCenter, glyph)
+            p.setFont(ui_font(13, QFont.Medium if a is active else QFont.Normal))
+            p.setPen(colour)
+            p.drawText(g.adjusted(40, 0, -12, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
+            if keys:
+                p.setFont(ui_font(11))
+                p.setPen(dim())
+                p.drawText(g.adjusted(0, 0, -14, 0), Qt.AlignVCenter | Qt.AlignRight, keys)
+            if a.menu():
+                p.setFont(ui_font(10, family=ICONS))
+                p.setPen(dim())
+                p.drawText(g.adjusted(0, 0, -12, 0), Qt.AlignVCenter | Qt.AlignRight, chr(0xE76C))
+        p.setOpacity(1)
+
+
+def source_icon(p, rect, source):
+    """A small drawn logo for where a song comes from. rect: a square. False if there's no logo for it."""
+    r = QRectF(rect)
+    x, y, w = r.left(), r.top(), r.width()
+    p.save()
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    if source == "YouTube":  # red rounded box, white play triangle
+        p.setBrush(QColor("#ff0033"))
+        p.drawRoundedRect(QRectF(x, y + w * 0.17, w, w * 0.66), w * 0.2, w * 0.2)
+        p.setBrush(QColor("#ffffff"))
+        p.drawPolygon(QPolygonF([QPointF(x + w * 0.4, y + w * 0.34), QPointF(x + w * 0.4, y + w * 0.66),
+                                 QPointF(x + w * 0.68, y + w * 0.5)]))
+    elif source == "SoundCloud":  # orange disc, white cloud with the stripes in front
+        p.setBrush(QColor("#ff5500"))
+        p.drawEllipse(r)
+        p.setBrush(QColor("#ffffff"))
+        base = y + w * 0.66
+        cloud = QPainterPath()
+        cloud.addEllipse(QRectF(x + w * 0.42, y + w * 0.32, w * 0.34, w * 0.34))
+        cloud.addEllipse(QRectF(x + w * 0.62, y + w * 0.44, w * 0.22, w * 0.22))
+        cloud.addRect(QRectF(x + w * 0.5, y + w * 0.5, w * 0.24, base - (y + w * 0.5)))
+        p.drawPath(cloud.simplified())
+        for n, top in enumerate((0.48, 0.42, 0.38)):
+            p.drawRect(QRectF(x + w * (0.2 + n * 0.09), y + w * top, w * 0.05, base - (y + w * top)))
+    elif source == "Deezer":  # the equaliser bars
+        colours = ["#a238ff", "#c64bd9", "#e95c9a", "#ff7a59", "#ffb340"]
+        heights = [0.36, 0.56, 0.78, 0.5, 0.66]
+        bw = w / 6.2
+        for n, (c, hgt) in enumerate(zip(colours, heights)):
+            p.setBrush(QColor(c))
+            p.drawRoundedRect(QRectF(x + n * bw * 1.25, y + w * (0.9 - hgt), bw, w * hgt), bw / 3, bw / 3)
+    elif source == "Spotify":  # green disc, three arcs
+        p.setBrush(QColor("#1ed760"))
+        p.drawEllipse(r)
+        for n, (top, thick) in enumerate(((0.3, 0.1), (0.46, 0.085), (0.6, 0.07))):
+            p.setPen(QPen(QColor("#0a0a0a"), w * thick, Qt.SolidLine, Qt.RoundCap))
+            span = 0.62 - n * 0.08
+            p.drawArc(QRectF(x + w * (0.5 - span / 2), y + w * top, w * span, w * 0.5), 35 * 16, 110 * 16)
+    elif source == "have":  # a tick for "already yours"
+        p.setPen(QPen(accent(), w * 0.14, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPolyline(QPolygonF([QPointF(x + w * 0.18, y + w * 0.52), QPointF(x + w * 0.42, y + w * 0.74),
+                                  QPointF(x + w * 0.84, y + w * 0.28)]))
+    else:
+        p.restore()
+        return False
+    p.restore()
+    return True
+
+
+def badge_width(p, text):
+    return p.fontMetrics().horizontalAdvance(text) + 16 + 18
+
+
+def draw_badge(p, rect, text, colour, icon):
+    """Pill with a logo then the name. Falls back to the name alone when there's no logo."""
+    p.fillPath(rounded_path(rect, rect.height() / 2), alpha(colour, 36))
+    has_icon = source_icon(p, QRectF(rect.left() + 7, rect.top() + (rect.height() - 14) / 2, 14, 14), icon)
+    p.setPen(colour)
+    p.drawText(rect.adjusted(25 if has_icon else 0, 0, -8 if has_icon else 0, 0),
+               (Qt.AlignLeft if has_icon else Qt.AlignHCenter) | Qt.AlignVCenter, text)
+
+
+SOURCE_COLOURS = {"YouTube": "#ff6b6b", "SoundCloud": "#ff9b4a", "Deezer": "#b78cff", "Spotify": "#4fd88a"}
+
+
+class HitRow(QStyledItemDelegate):
+    """A song in a list: cover (or track number), title, artist and album, a badge and the length.
+
+    Item data: Qt.UserRole = the hit dict, Qt.UserRole + 1 = a 50px cover pixmap (or None).
+    Hit keys used: title, artist, album, duration, source (badge), locked, num (track number instead of a cover),
+    have (in the library: badge instead of the source), current (the song you came from: accent title).
+    expect: the length of the song being matched; hits that agree get a tick.
+    buttons: a preview and a download button at the right end of each row (clicks: HitButtons).
+      status(hit) -> (download state, preview state, preview progress 0..1) says what they show:
+      download '' / 'busy' / 'done' / 'failed', preview '' / 'loading' / 'playing'.
+    """
+    SIZE, GAP = 34, 6
+
+    def __init__(self, parent=None, expect=0, buttons=False, status=None, cover_click=False):
+        super().__init__(parent)
+        self.expect, self.buttons = expect, buttons
+        self.cover_click = cover_click  # the cover is a play-preview button too (online search results)
+        self.status = status or (lambda h: ("", "", 0.0))
+        self.hot = None  # (row, slot) under the mouse
+
+    def button_rects(self, r):
+        """slot -> rect, for a row's (already inset) rect."""
+        s = self.SIZE
+        get = QRect(r.right() - 10 - s, r.top() + (r.height() - s) // 2, s, s)
+        rects = {"preview": get.translated(-s - self.GAP, 0), "get": get}
+        if self.cover_click:
+            rects["cover"] = self.cover_rect(r)
+        return rects
+
+    @staticmethod
+    def cover_rect(r):
+        return QRect(r.left() + 9, r.top() + (r.height() - 50) // 2, 50, 50)
+
+    def spec(self, h, slot):
+        """(action or '' when it can't be clicked, glyph, tooltip, look) for one of a row's buttons."""
+        got, heard, _ = self.status(h)
+        if slot == "cover":
+            slot = "preview"
+        if slot == "preview":
+            if h.get("have"):
+                return "play", PLAY, "Play", ""
+            return {"loading": ("preview", "", "Stop loading the preview", "loading"),
+                    "playing": ("preview", STOP, "Stop preview", "playing")}.get(
+                heard, ("preview", PLAY, "Play preview", ""))
+        if h.get("have") or got == "done":
+            return "", TICK, "In your library", "done"
+        return {"busy": ("", "", "Downloading…", "busy"),
+                "failed": ("get", RETRY, "Couldn't download it. Click to try again", "failed")}.get(
+            got, ("get", DOWNLOAD, "Download", ""))
+
+    def paint_buttons(self, p, r, h, row, lit=False):
+        """lit: the row is picked or under the mouse, so its download button fills in."""
+        _, _, progress = self.status(h)
+        for slot, rect in self.button_rects(r).items():
+            if slot == "cover":
+                continue  # drawn over the cover in paint()
+            action, glyph, _, look = self.spec(h, slot)
+            hot = bool(action) and self.hot == (row, slot)
+            c = QRectF(rect)
+            # download: filled like the sidebar's download buttons, on the row in play (a whole column would shout)
+            primary = action == "get" and not look and (lit or hot)
+            if primary:
+                p.setPen(Qt.NoPen)
+                p.setBrush(accent().lighter(115) if hot else accent())
+            elif look == "playing":
+                p.setPen(Qt.NoPen)
+                p.setBrush(alpha(accent(), 70 if hot else 46))
+            elif look == "done":
+                p.setPen(Qt.NoPen)
+                p.setBrush(alpha(accent(), 34))
+            elif look == "failed":
+                p.setPen(QPen(QColor(255, 140, 130, 110 if hot else 70), 1))
+                p.setBrush(QColor(228, 92, 92, 70 if hot else 40))
+            elif look == "busy":
+                p.setPen(Qt.NoPen)
+                p.setBrush(Qt.NoBrush)
+            else:
+                p.setPen(QPen(QColor(255, 255, 255, 80 if hot else 44), 1))
+                p.setBrush(QColor(255, 255, 255, 46 if hot else 18))
+            p.drawEllipse(c.adjusted(0.5, 0.5, -0.5, -0.5))
+            ring = c.adjusted(2.5, 2.5, -2.5, -2.5)
+            if look in ("loading", "busy"):  # spinner
+                p.setPen(QPen(QColor(255, 255, 255, 30), 2))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(ring)
+                p.setPen(QPen(accent(), 2, Qt.SolidLine, Qt.RoundCap))
+                p.drawArc(ring, int(-(time.monotonic() * 360) % 360 * 16), 100 * 16)
+            elif look == "playing" and progress > 0:
+                p.setPen(QPen(accent(), 2, Qt.SolidLine, Qt.RoundCap))
+                p.setBrush(Qt.NoBrush)
+                p.drawArc(ring, 90 * 16, int(-progress * 360 * 16))
+            if glyph:
+                p.setFont(ui_font({PLAY: 13, STOP: 12, DOWNLOAD: 15}.get(glyph, 14), family=ICONS))
+                p.setPen(QColor("#0c1a16") if primary else
+                         accent().lighter(115) if look == "done" or (action == "get" and not look) else
+                         QColor("#ffb4ae") if look == "failed" else
+                         QColor(TEXT) if hot or look == "playing" else QColor(SOFT))
+                # the play triangle looks off-centre when it's centred on its box
+                p.drawText(c.translated(1 if glyph == PLAY else 0, 0), Qt.AlignCenter, glyph)
+
+    def paint_cover_button(self, p, box, h, row):
+        """Play / stop over the cover while it's under the mouse or its preview is on, with progress around it."""
+        _, heard, progress = self.status(h)
+        action, glyph, _, look = self.spec(h, "cover")
+        hot = self.hot == (row, "cover")
+        if not (hot or look in ("loading", "playing")):
+            return
+        p.save()
+        p.fillPath(rounded_path(QRectF(box), 9), QColor(0, 0, 0, 150 if hot else 120))
+        ring = QRectF(box).adjusted(10, 10, -10, -10)
+        if look == "loading":
+            p.setPen(QPen(QColor(255, 255, 255, 40), 2.5))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(ring)
+            p.setPen(QPen(accent(), 2.5, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(ring, int(-(time.monotonic() * 360) % 360 * 16), 100 * 16)
+        elif look == "playing" and progress > 0:
+            p.setPen(QPen(QColor(255, 255, 255, 40), 2.5))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(ring)
+            p.setPen(QPen(accent(), 2.5, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(ring, 90 * 16, int(-progress * 360 * 16))
+        if glyph:
+            p.setFont(ui_font(15 if glyph == PLAY else 13, family=ICONS))
+            p.setPen(QColor(TEXT))
+            p.drawText(QRectF(box).translated(1.5 if glyph == PLAY else 0, 0), Qt.AlignCenter, glyph)
+        p.restore()
+
+    def sizeHint(self, option, index):
+        return QSize(10, 58 if (index.data(Qt.UserRole) or {}).get("num") else 70)
+
+    def paint(self, p, opt, index):
+        h = index.data(Qt.UserRole) or {}
+        pm = index.data(Qt.UserRole + 1)
+        picked, hover = opt.state & QStyle.State_Selected, opt.state & QStyle.State_MouseOver
+        tint = accent()
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRect(opt.rect).adjusted(2, 2, -6, -2)
+        if picked:
+            lit_row(p, r, tint, 12)
+        elif hover:
+            p.fillPath(rounded_path(r, 12), QColor(255, 255, 255, 14))
+        num = h.get("num")
+        box = QRect(r.left() + 9, r.top() + (r.height() - 50) // 2, 50, 50)
+        if num:
+            p.setFont(ui_font(14, QFont.Medium))
+            p.setPen(tint if h.get("current") else dim())
+            p.drawText(QRect(r.left() + 6, r.top(), 34, r.height()), Qt.AlignCenter, str(num))
+            box = QRect(r.left() + 6, r.top(), 34, r.height())
+        elif pm is not None and not pm.isNull():
+            p.drawPixmap(box, pm)
+        else:
+            initials_tile(p, box, h.get("title", "?"), 9, 16)
+        if self.cover_click and not num:
+            self.paint_cover_button(p, box, h, index.row())
+        # right column: a badge, and the length
+        if h.get("have"):
+            badge, c = "In library", tint
+        else:
+            badge, c = h.get("source", ""), QColor(SOURCE_COLOURS.get(h.get("source", ""), SOFT))
+        icon = "have" if h.get("have") else h.get("source", "")
+        p.setFont(ui_font(11, QFont.DemiBold))
+        pill_w = badge_width(p, badge) if badge else 0
+        right = r.right() - 12
+        if self.buttons:
+            right = self.button_rects(r)["preview"].left() - 16
+            self.paint_buttons(p, r, h, index.row(), bool(picked or hover))
+            p.setFont(ui_font(11, QFont.DemiBold))
+        d = int(h.get("duration") or 0)
+        if num:  # one line: badge, then the length beside it
+            length_w = 44
+            if badge:
+                draw_badge(p, QRectF(right - length_w - 10 - pill_w, r.top() + (r.height() - 22) / 2, pill_w, 22),
+                           badge, c, icon)
+            if d:
+                p.setFont(ui_font(12))
+                p.setPen(dim())
+                p.drawText(QRect(right - length_w, r.top(), length_w, r.height()), Qt.AlignRight | Qt.AlignVCenter,
+                           f"{d // 60}:{d % 60:02d}")
+            reserve = length_w + (pill_w + 10 if badge else 0)
+        else:
+            if badge:
+                draw_badge(p, QRectF(right - pill_w, r.top() + 11, pill_w, 22), badge, c, icon)
+            if d:
+                match = self.expect and abs(d - self.expect) <= 3
+                p.setFont(ui_font(12, QFont.Medium if match else QFont.Normal))
+                p.setPen(tint if match else dim())
+                p.drawText(QRect(right - 120, r.top() + 36, 120, 20), Qt.AlignRight | Qt.AlignVCenter,
+                           ("✓ " if match else "") + f"{d // 60}:{d % 60:02d}")
+            reserve = max(pill_w, 70)
+        x = box.right() + 14
+        w = right - reserve - 12 - x
+        top = r.top() + (r.height() - 42) // 2
+        p.setFont(ui_font(14, QFont.DemiBold))
+        p.setPen(tint if h.get("current") else QColor(TEXT))
+        p.drawText(QRect(x, top, w, 22), Qt.AlignVCenter,
+                   p.fontMetrics().elidedText(h.get("title", ""), Qt.ElideRight, w))
+        bits = [b for b in (h.get("artist"), "" if num else h.get("album")) if b]
+        if h.get("locked") and not h.get("have") and h.get("source"):
+            bits.append("audio from YouTube")
+        p.setFont(ui_font(12))
+        p.setPen(soft() if picked else dim())
+        p.drawText(QRect(x, top + 22, w, 20), Qt.AlignVCenter,
+                   p.fontMetrics().elidedText("  ·  ".join(bits), Qt.ElideRight, w))
+        p.restore()
+
+
+class HitButtons(QObject):
+    """Clicks, hover and tooltips for the buttons a HitRow(buttons=True) paints.
+
+    clicked(action, hit): action is 'preview', 'play' (a song that's in the library) or 'get'.
+    A double-click on a button counts as a second click, and isn't passed on as a double-click on the row.
+    """
+    clicked = pyqtSignal(str, object)
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.view, self.down = view, None
+        view.setMouseTracking(True)
+        view.viewport().installEventFilter(self)
+
+    def at(self, pos):
+        """(index, slot, spec) under pos; slot is None off the buttons."""
+        d, index = self.view.itemDelegate(), self.view.indexAt(pos)
+        if not index.isValid() or not getattr(d, "buttons", False):
+            return index, None, None
+        h = index.data(Qt.UserRole) or {}
+        r = QRect(self.view.visualRect(index)).adjusted(2, 2, -6, -2)
+        for slot, rect in d.button_rects(r).items():
+            if rect.adjusted(-3, -3, 3, 3).contains(pos):
+                return index, slot, d.spec(h, slot)
+        return index, None, None
+
+    def set_hot(self, hot):
+        d = self.view.itemDelegate()
+        if getattr(d, "hot", None) != hot:
+            d.hot = hot
+            self.view.viewport().update()
+        if hot:
+            self.view.viewport().setCursor(Qt.PointingHandCursor)
+        else:
+            self.view.viewport().unsetCursor()
+
+    def eventFilter(self, obj, e):
+        t = e.type()
+        if t == QEvent.Leave:
+            self.set_hot(None)
+            return False
+        if t not in (QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.MouseButtonDblClick, QEvent.MouseButtonRelease,
+                     QEvent.ToolTip):
+            return False
+        index, slot, spec = self.at(e.pos())
+        live = bool(slot and spec[0])
+        if t == QEvent.ToolTip:
+            if slot:
+                QToolTip.showText(e.globalPos(), spec[2], self.view.viewport())
+                return True
+            return False
+        if t == QEvent.MouseMove:
+            self.set_hot((index.row(), slot) if live else None)
+            return bool(self.down)  # no drag-selecting from a button
+        if e.button() != Qt.LeftButton:
+            return False
+        if t in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
+            if not live:
+                return False
+            self.down = (index.row(), slot)
+            self.view.setCurrentIndex(index)
+            return True
+        if self.down:  # release
+            was, self.down = self.down, None
+            if live and was == (index.row(), slot):
+                self.clicked.emit(spec[0], index.data(Qt.UserRole) or {})
+            return True
+        return False
+
+
+class LinkChip(QAbstractButton):
+    """A quiet pill that's clearly a button: an icon, a line of text and a chevron."""
+
+    def __init__(self, glyph, text="", parent=None):
+        super().__init__(parent)
+        self.glyph = glyph
+        self.setText(text)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setAttribute(Qt.WA_Hover)
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+
+    def sizeHint(self):
+        w = self.fontMetrics().horizontalAdvance(self.text()) if self.text() else 0
+        return QSize(min(14 + 18 + 10 + w + 12 + 12 + 14, 2000), 34)
+
+    def setText(self, text):
+        super().setText(text)
+        self.updateGeometry()
+
+    def enterEvent(self, e):
+        self.update()
+
+    def leaveEvent(self, e):
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        hot, down = self.underMouse(), self.isDown()
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = rounded_path(r, r.height() / 2)
+        p.fillPath(path, QColor(255, 255, 255, 16 if down else 30 if hot else 14))
+        p.setPen(QPen(alpha(accent(), 120 if hot else 70), 1))
+        p.drawPath(path)
+        x = 14
+        p.setFont(ui_font(15, family=ICONS))
+        p.setPen(accent())
+        p.drawText(QRect(x, 0, 18, self.height()), Qt.AlignCenter, self.glyph)
+        x += 18 + 10
+        p.setFont(self.font())
+        p.setPen(QColor(TEXT) if hot else soft())
+        tw = self.width() - x - 12 - 12 - 14
+        p.drawText(QRect(x, 0, tw, self.height()), Qt.AlignVCenter,
+                   p.fontMetrics().elidedText(self.text(), Qt.ElideRight, tw))
+        p.setFont(ui_font(10, family=ICONS))
+        p.setPen(QColor(TEXT) if hot else dim())
+        p.drawText(QRect(self.width() - 14 - 12, 0, 12, self.height()), Qt.AlignCenter, CHEVRON)

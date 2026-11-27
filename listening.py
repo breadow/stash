@@ -235,12 +235,28 @@ def find(track):
     searches = [f"ytsearch10:{query}", f"scsearch6:{query}"]
     if not track.browser:
         searches.insert(1, f"ytsearch8:{query} official audio")
+    def run(search):
+        """All searches go out at once (each takes a second or two). SoundCloud goes through its own search API:
+        yt-dlp's scsearch can take half a minute. Tracks SoundCloud only streams with DRM can't be downloaded."""
+        if search.startswith("sc"):
+            import websearch
+            return [{"title": h["title"], "uploader": h["artist"], "duration": h["duration"], "url": h["url"]}
+                    for h in websearch.soundcloud(query)[:6] if not h["locked"]]
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(search, download=False).get("entries") or []
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(len(searches)) as pool:
+        pending = [(search, pool.submit(run, search)) for search in searches]
+        results = []
+        for search, job in pending:
+            try:
+                results.append((search, job.result()))
+            except Exception:
+                results.append((search, None))
     found, errors, seen = {}, 0, []
-    for search in searches:
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                hits = ydl.extract_info(search, download=False).get("entries") or []
-        except Exception:
+    for search, hits in results:
+        if hits is None:
             errors += 1
             continue
         seen += [(search, rank, hit) for rank, hit in enumerate(hits) if hit]
