@@ -1,6 +1,8 @@
 """Stash - quick-access library for songs, videos, sound effects and edit files."""
 import ctypes
+import json
 import math
+import random
 import os
 import subprocess
 import sys
@@ -41,15 +43,15 @@ try:
 except Exception:
     pass  # a failed update must never stop Stash from starting
 
-from PyQt5.QtCore import (QAbstractListModel, QAbstractNativeEventFilter, QEvent, QEventLoop, QFile,
-                          QFileSystemWatcher, QMimeData, QModelIndex, QEasingCurve, QPoint, QPropertyAnimation, QSize, Qt,
+from PyQt5.QtCore import (QAbstractListModel, QAbstractNativeEventFilter, QByteArray, QEvent, QEventLoop, QFile,
+                          QFileSystemWatcher, QMimeData, QModelIndex, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QSize, Qt,
                           QThread, QThreadPool, QTimer, QUrl, QVariantAnimation, pyqtSignal)
 from PyQt5 import sip
-from PyQt5.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
+from PyQt5.QtGui import QColor, QPalette, QDesktopServices, QIcon, QPainter, QPixmap
 from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
 from PyQt5.QtMultimediaWidgets import QVideoWidget
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
-from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout,
+from PyQt5.QtWidgets import (QApplication, QFrame, QSizePolicy, QDialog, QFileDialog, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout,
                              QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu,
                              QMessageBox, QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget)
 
@@ -58,7 +60,7 @@ import library as L
 import listening
 import meta as M
 import ui
-from ui import (FxPanel, Details, Glass, Header, IconButton, ListenRow, RailRow, Row, Wave, age_text, app_icon, clock, dark_titlebar,
+from ui import (Dropdown, FxPanel, SideButton, Toggle, Details, Glass, Header, IconButton, ListenRow, RailRow, Row, Wave, age_text, app_icon, clock, dark_titlebar,
                 is_audio, is_video, rounded, size_text)
 from workers import CopyThread, Download, ScanThread, Signals, ThumbJob, WaveJob
 
@@ -215,71 +217,188 @@ class SettingsDialog(QDialog):
         super().__init__(win)
         self.win = win
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(520)
+        self.setFixedWidth(740)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 20, 24, 20)
-        lay.setSpacing(8)
+        lay.setContentsMargins(28, 22, 28, 22)
+        lay.setSpacing(0)
+        lay.addWidget(QLabel("Settings", objectName="dialoghead"))
+        lay.addSpacing(14)
 
-        def heading(text):
-            lab = QLabel(text, objectName="big")
-            lay.addSpacing(6)
-            lay.addWidget(lab)
+        # -- Library
+        card = self.card(lay, "Library")
+        self.folder = self.row(card, "Library folder", str(L.ROOT))
+        self.add_buttons(self.folder, ("Open", lambda: os.startfile(str(L.ROOT))), ("Change…", win.move_library))
+        self.line(card)
+        self.linked = self.row(card, "Linked folders", "")
+        self.add_buttons(self.linked, ("Link a folder…", lambda: (self.hide(), win.link_folder(), self.refresh())))
 
-        heading("Library")
-        row = QHBoxLayout()
-        self.folder = QLabel(str(L.ROOT), objectName="soft")
-        self.folder.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        row.addWidget(self.folder, 1)
-        change = QPushButton("Change…")
-        change.clicked.connect(win.move_library)
-        row.addWidget(change)
-        lay.addLayout(row)
-        self.autostart = QCheckBox("Start Stash with Windows (hidden, ready on the hotkey)")
-        self.autostart.setChecked(STARTUP.exists())
-        self.autostart.toggled.connect(set_autostart)
-        lay.addWidget(self.autostart)
+        # -- General
+        card = self.card(lay, "General")
+        r = self.row(card, "Start with Windows", "Stash waits in the tray, so the hotkey works straight away.")
+        self.autostart = Toggle()
+        self.autostart.toggled.connect(self.set_autostart)
+        r.controls.addWidget(self.autostart)
+        self.line(card)
+        r = self.row(card, "Pause Spotify and the browser when Stash plays",
+                     "So two songs never play over each other. When Stash is quiet, its player controls them instead.")
+        self.pause_others = Toggle()
+        self.pause_others.toggled.connect(lambda on: (win.lib.settings.__setitem__("pause_others", on),
+                                                      win.lib.save_settings()))
+        r.controls.addWidget(self.pause_others)
 
-        heading("Updates")
-        lay.addWidget(QLabel(f"You have Stash {updater.current_version()}", objectName="dim"))
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Check for updates"))
-        self.freq = QComboBox()
+        # -- Updates
+        card = self.card(lay, "Updates")
+        dev = updater.is_dev_copy()
+        r = self.row(card, "Check for updates", f"You have Stash {updater.current_version()}" +
+                     ("  ·  your copy is the source, so it only publishes" if dev else ""))
+        self.freq = Dropdown()
+        self.freq.setMinimumWidth(190)
         for label, minutes in updater.FREQUENCIES:
             self.freq.addItem(label, minutes)
         self.freq.setCurrentIndex(max(0, self.freq.findData(win.update_minutes())))
         self.freq.currentIndexChanged.connect(lambda _: win.set_update_minutes(self.freq.currentData()))
-        row.addWidget(self.freq)
-        row.addStretch()
+        r.controls.addWidget(self.freq)
+        self.line(card)
+        self.status_row = self.row(card, "", "")
         self.check = QPushButton("Check now")
+        self.check.setCursor(Qt.PointingHandCursor)
         self.check.clicked.connect(win.check_updates)
-        row.addWidget(self.check)
-        lay.addLayout(row)
-        row = QHBoxLayout()
-        self.state = QLabel("", objectName="soft")
-        self.state.setWordWrap(True)
-        row.addWidget(self.state, 1)
         self.restart_btn = QPushButton("Restart now", objectName="primary")
+        self.restart_btn.setCursor(Qt.PointingHandCursor)
         self.restart_btn.clicked.connect(lambda: win.restart_app(hidden=False))
-        row.addWidget(self.restart_btn)
-        lay.addLayout(row)
-        if updater.is_dev_copy():
-            for w in (self.freq, self.check):
-                w.setEnabled(False)
+        self.status_row.controls.addWidget(self.check)
+        self.status_row.controls.addWidget(self.restart_btn)
+
+        # -- Shortcuts
+        card = self.card(lay, "Keyboard shortcuts")
+        hot, grab = win.lib.settings.get("hotkey", "Ctrl+Alt+Space"), win.lib.settings.get("grab_hotkey", "Ctrl+Alt+D")
+        keys = [(hot, "Open or hide Stash"), (grab, "Download what's playing"), ("Space", "Play / pause"),
+                ("Enter", "Play the selected song"), ("Ctrl+C", "Copy the file"), ("Ctrl+D", "Favourite"),
+                ("F2", "Rename"), ("Del", "Delete"), ("Ctrl+F", "Search"), ("Esc", "Hide Stash")]
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 12, 0, 6)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        grid.setColumnMinimumWidth(0, 150)
+        grid.setColumnMinimumWidth(2, 150)
+        for n, (combo, what) in enumerate(keys):
+            r, c = n // 2, (n % 2) * 2
+            caps = QHBoxLayout()
+            caps.setSpacing(3)
+            for i, part in enumerate(combo.split("+")):
+                if i:
+                    caps.addWidget(QLabel("+", objectName="plus"))
+                cap = QLabel(part, objectName="key")
+                cap.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+                caps.addWidget(cap)
+            caps.addStretch()
+            holder = QWidget()
+            holder.setLayout(caps)
+            caps.setContentsMargins(0, 0, 0, 0)
+            grid.addWidget(holder, r, c)
+            what_label = QLabel(what, objectName="soft")
+            what_label.setMinimumWidth(what_label.sizeHint().width())
+            grid.addWidget(what_label, r, c + 1)
+        card.addLayout(grid)
+        tip = QLabel("Drag any song or clip straight from the list into your video editor.", objectName="dim")
+        tip.setContentsMargins(0, 4, 0, 10)
+        card.addWidget(tip)
+
+        lay.addSpacing(18)
+        done = QPushButton("Done", objectName="primary")
+        done.setCursor(Qt.PointingHandCursor)
+        done.setMinimumWidth(110)
+        done.clicked.connect(self.accept)
+        lay.addWidget(done, 0, Qt.AlignRight)
+        dark_titlebar(self)
+        self.refresh()
+
+    # -- building blocks
+    def card(self, lay, title):
         lay.addSpacing(10)
-        close = QPushButton("Done")
-        close.clicked.connect(self.accept)
-        lay.addWidget(close, 0, Qt.AlignRight)
+        lab = QLabel(title.upper(), objectName="section")
+        lab.setContentsMargins(4, 0, 0, 6)
+        lay.addWidget(lab)
+        box = Glass(16)
+        inner = QVBoxLayout(box)
+        inner.setContentsMargins(18, 6, 16, 6)
+        inner.setSpacing(0)
+        lay.addWidget(box)
+        return inner
+
+    def row(self, card, title, sub):
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 12, 0, 12)
+        h.setSpacing(14)
+        words = QVBoxLayout()
+        words.setSpacing(3)
+        w.title = QLabel(title, objectName="settitle")
+        w.sub = QLabel(sub, objectName="dim")
+        w.sub.setWordWrap(True)
+        w.sub.setTextFormat(Qt.PlainText)
+        words.addWidget(w.title)
+        words.addWidget(w.sub)
+        h.addLayout(words, 1)
+        w.controls = QHBoxLayout()
+        w.controls.setSpacing(8)
+        h.addLayout(w.controls)
+        card.addWidget(w)
+        return w
+
+    def add_buttons(self, row, *buttons):
+        for text, fn in buttons:
+            b = QPushButton(text)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(fn)
+            row.controls.addWidget(b)
+
+    def line(self, card):
+        f = QFrame()
+        f.setFixedHeight(1)
+        f.setStyleSheet("background:rgba(255,255,255,18);")
+        card.addWidget(f)
+
+    def set_autostart(self, on):
+        set_autostart(on)
+        self.win.say("Stash will start with Windows" if on else "Stash won't start with Windows", 2500)
+
+    # -- state
+    def refresh(self):
+        self.folder.sub.setText(str(L.ROOT))
+        links = [f for f in self.win.lib.settings.get("linked_folders", [])]
+        self.linked.sub.setText("\n".join(links) if links else
+                                "Show another folder (like your clips) here without moving anything into the library.")
+        self.autostart.set_quietly(autostart_on())
+        self.pause_others.set_quietly(self.win.lib.settings.get("pause_others", True))
+        accent = self.win.accent
+        self.autostart.color = self.pause_others.color = accent
+        self.win.tint_labels(self)
         self.show_state()
 
     def show_state(self):
         status, text = self.win.update_state
+        title, sub = {
+            "staged": (f"Stash {text} is ready", "It installs itself next time Stash is hidden, or restart now."),
+            "latest": ("You're up to date", "Stash checks again by itself."),
+            "checking": ("Checking…", "Looking for a newer version."),
+            "dev": ("Updates are off here", "This copy is the source code, so it never replaces itself."),
+            "error": ("Couldn't check just now", text),
+        }.get(status, ("Updates", "Stash looks for new versions on GitHub."))
+        self.status_row.title.setText(title)
+        self.status_row.sub.setText(sub)
         self.restart_btn.setVisible(status == "staged")
-        self.check.setText("Checking…" if status == "checking" else "Check now")
-        self.state.setText({
-            "staged": f"Stash {text} is downloaded. It installs itself next time Stash is hidden, or restart now.",
-            "latest": "You're up to date.",
-            "checking": "Looking for a newer version…",
-        }.get(status, text))
+        self.check.setVisible(status != "staged")
+        self.check.setEnabled(status != "checking")
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor(ui.BG))
+        ui.glow_spot(p, QPointF(self.width() * 0.1, 0), 340, self.win.accent, 70)
+        ui.glow_spot(p, QPointF(self.width(), self.height()), 380, ui.partner(self.win.accent), 45)
 
 
 class Window(QWidget):
@@ -310,6 +429,8 @@ class Window(QWidget):
         self.repeat = lib.settings.get("repeat") if lib.settings.get("repeat") in ("off", "one", "all") else "off"
         self.media_tempo, self.fx_token, self.wanted, self.seek_after, self.fx_panel = 1.0, 0, None, None, None
         self.server, self.tray, self.settings_dialog, self.updating = None, None, None, None
+        # the player bar can drive Spotify, a browser tab or any other player Windows knows about
+        self.last_active, self.remote_key, self.remote_shown, self.local_peaks = "local", None, None, b""
         self.update_state = ("staged", updater.staged_version()) if updater.staged_version() else ("", "")
         if updater.is_dev_copy():
             self.update_state = ("dev", "This is your development copy, so it doesn't update itself. "
@@ -339,6 +460,10 @@ class Window(QWidget):
         self.scanner, self.rescan_again = None, False
         self.rescan()
         self.listener.start()
+        self.quiet_timer = QTimer(self, interval=60_000)  # while an update waits: is now a good moment?
+        self.quiet_timer.timeout.connect(self.update_if_idle)
+        if self.update_state[0] == "staged":
+            self.quiet_timer.start()
         self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(lambda: self.check_updates(quiet=True))
         self.set_update_minutes(self.update_minutes(), save=False)
@@ -376,6 +501,10 @@ class Window(QWidget):
             row.get.connect(self.grab)
             row.show_it.connect(self.show_grabbed)
             sl.addWidget(row)
+        sl.addSpacing(4)
+        self.settings_btn = SideButton(ui.GEAR, "Settings")
+        self.settings_btn.clicked.connect(self.open_settings)
+        sl.addWidget(self.settings_btn)
         top.addWidget(side)
 
         mid = QVBoxLayout()
@@ -385,23 +514,17 @@ class Window(QWidget):
         self.search = QLineEdit(objectName="search")
         self.search.setPlaceholderText("Search, or paste a YouTube / SoundCloud / Spotify link")
         self.search.textChanged.connect(self.on_text)
-        glass = QLabel(ui.SEARCH, self.search)
+        glass = self.search_icon = QLabel(ui.SEARCH, self.search)
         glass.setStyleSheet(f"font-family:'{ui.ICONS}'; font-size:16px; color:{ui.DIM};")
         glass.setGeometry(17, 12, 20, 20)
         glass.setAttribute(Qt.WA_TransparentForMouseEvents)
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        row.addWidget(self.search, 1)
-        gear = IconButton(ui.GEAR, "Settings", 16, 44)
-        gear.clicked.connect(self.open_settings)
-        row.addWidget(gear)
-        mid.addLayout(row)
+        mid.addWidget(self.search)
 
         self.getbar = Glass(20)
         g = QHBoxLayout(self.getbar)
         g.setContentsMargins(16, 10, 10, 10)
         g.addWidget(QLabel("Download as", objectName="soft"))
-        self.getcat = QComboBox()
+        self.getcat = Dropdown()
         self.getcat.setEditable(True)
         self.as_song, self.as_video = QPushButton("Song"), QPushButton("Video")
         for b in (self.as_song, self.as_video):
@@ -585,6 +708,8 @@ class Window(QWidget):
         self.status_timer = QTimer(self, singleShot=True)
         self.status_timer.timeout.connect(self.hide_status)
         dark_titlebar(self)
+        ui.set_tint(self.accent)
+        self.tint_labels(self)
 
     def say(self, text, ms=6000):
         self.status.setText(text)
@@ -632,6 +757,9 @@ class Window(QWidget):
         self.refilter()
         self.load_meta()
         self.show_heard()
+        if not getattr(self, "resumed", False):
+            self.resumed = True
+            self.resume()
 
     # ---- song info -------------------------------------------------------
     def load_meta(self):
@@ -712,12 +840,17 @@ class Window(QWidget):
         self.fade = float(t)
         self.accent = ui.mix(self.lamp_from, self.lamp_to, self.fade)
         self.wave.color = self.playbtn.disc = self.accent
+        self.settings_btn.color = self.accent
         self.show_switches()
         self.halo.setColor(ui.alpha(self.accent, 255))
         self.ring.setColor(ui.alpha(self.accent, 190))
+        ui.set_tint(self.accent)
         if self.fade >= 1:
             self.back_old = None
             self.show_heard()
+            self.tint_labels(self)
+            if self.settings_dialog and self.settings_dialog.isVisible():
+                self.tint_labels(self.settings_dialog)
         self.update()
 
     def paintEvent(self, _):
@@ -766,11 +899,17 @@ class Window(QWidget):
         dt = min(0.1, now - self.last_tick)
         self.last_tick = now
         self.frame += 1
-        on = self.playing()
-        ms, dur = self.position(), self.player.duration()
+        r = self.remote() if self.heard else None
+        if r:
+            on, ms, dur = r.playing, r.now() * 1000, r.duration * 1000
+            if self.frame % 8 == 0:
+                self.t_now.setText(clock(int(ms)))
+                self.t_end.setText(clock(int(dur)))
+        else:
+            on, ms, dur = self.playing(), self.position(), self.player.duration()
         self.energy += ((1.0 if on else 0.0) - self.energy) * (1 - math.exp(-dt * 7))
         goal = [0.0] * 5
-        if on and self.bands:
+        if on and self.bands and not r:
             # blend neighbouring analysis frames so 30 per second looks continuous
             f = max(0.0, ms * self.media_tempo / 1000 * 30)  # analysis is of the original song
             last = len(self.bands) // 5 - 1
@@ -833,6 +972,10 @@ class Window(QWidget):
             self.play(index.data(Qt.UserRole))
 
     def step(self, by):
+        r = self.remote()
+        if r:
+            self.last_active = "remote"
+            return self.listener.send(r.app_id, "next" if by > 0 else "previous")
         rows = [i for i in self.model.rows if is_audio(i.path) or is_video(i.path)]
         if not rows:
             return
@@ -1080,21 +1223,28 @@ class Window(QWidget):
         self.player.mediaStatusChanged.connect(self.on_media_status)
         self.player.error.connect(self.on_player_error)
 
-    def play(self, item):
+    def play(self, item, at=0, autoplay=True):
         if not item:
             return
-        if item.path == self.current:
+        if item.path == self.current and autoplay:
             return self.toggle()
         if os.path.splitext(item.path)[1].lower() not in L.AUDIO | L.VIDEO:
             os.startfile(item.path)
             return
         self.current = item.path
+        self.last_active, self.remote_shown = "local", None
         self.show_details()
         self.wave.clear()
         self.bands, self.at_ms, self.at_time = b"", 0.0, time.perf_counter()
         self.show_now(item)
         self.pool.start(WaveJob(item.path, self.sig), 1)
-        self.load_media(item.path, 0, True)
+        self.load_media(item.path, at, autoplay)
+        if not autoplay:
+            self.at_ms, self.at_time = float(at) / self.media_tempo, time.perf_counter()
+            dur = (self.meta.get(item.fid).get("duration") or 0) * 1000
+            self.t_now.setText(clock(int(at)))
+            if dur:
+                self.wave.target = self.wave.shown = min(1.0, at / dur)
         self.list.viewport().update()
 
     def unload(self, paths):
@@ -1265,6 +1415,12 @@ class Window(QWidget):
             self.say("Couldn't save the copy. " + problem)
 
     def toggle(self, *_):
+        r = self.remote()
+        if r:
+            self.last_active = "remote"
+            self.listener.send(r.app_id, "play_pause")
+            r.position, r.updated, r.playing = r.now(), time.time(), not r.playing  # show it now, confirm later
+            return self.refresh_bar()
         if self.current is None:
             rows = self.selected()
             if rows:
@@ -1286,6 +1442,14 @@ class Window(QWidget):
         self.at_ms, self.at_time = float(self.player.position()), time.perf_counter()
         self.wake()  # it stops itself once everything has settled
         self.list.viewport().update()
+        if on:
+            self.last_active = "local"
+            if self.lib.settings.get("pause_others", True):
+                for t in self.heard:
+                    if t.playing:
+                        self.listener.send(t.app_id, "pause")
+                        t.position, t.updated, t.playing = t.now(), time.time(), False
+        self.refresh_bar()
 
     def on_player_error(self, *_):
         if self.current:
@@ -1303,11 +1467,20 @@ class Window(QWidget):
 
     def on_wave(self, path, peaks, bands):
         if path == self.current:
-            self.bands = bands
-            self.wave.load(peaks)
+            self.bands, self.local_peaks = bands, peaks
+            if not self.remote_shown:
+                self.wave.load(peaks)
             self.wake()
 
     def seek_to(self, f):
+        r = self.remote()
+        if r:
+            if not r.can_seek:
+                return self.say(f"{r.app} doesn't let other apps jump around in the song.", 3000)
+            self.listener.send(r.app_id, "seek", f * r.duration)
+            r.position, r.updated = f * r.duration, time.time()
+            self.seek_hold = (r.key, r.position, r.updated)
+            return self.wake()
         ms = int(f * self.player.duration())
         self.player.setPosition(ms)
         self.at_ms, self.at_time = float(ms), time.perf_counter()
@@ -1327,8 +1500,86 @@ class Window(QWidget):
 
     # ---- listening now ---------------------------------------------------
     def on_heard(self, tracks):
+        hold = getattr(self, "seek_hold", None)
+        if hold:  # some players only report a new position once they play again: trust where we sent them
+            key, pos, when = hold
+            t = next((t for t in tracks if t.key == key), None)
+            if t and t.updated < when and time.time() - when < 600:
+                t.position, t.updated = pos, when
+            else:
+                self.seek_hold = None
         self.heard = tracks
         self.show_heard()
+        self.refresh_bar()
+
+    # ---- the bar as a remote for Spotify / the browser ------------------------
+    def remote(self):
+        """The outside player the bar is showing, or None while it's Stash's own song."""
+        if self.playing() or self.wanted or self.seek_after:
+            return None
+        live = next((t for t in self.heard if t.playing), None)
+        if live:
+            return live
+        if self.last_active == "remote" and self.heard:
+            return next((t for t in self.heard if t.key == self.remote_key), self.heard[0])
+        return None
+
+    def refresh_bar(self):
+        r = self.remote()
+        if r:
+            self.remote_key, self.last_active = r.key, "remote"  # stays the target until Stash plays something
+            if self.remote_shown != (r.key, len(r.cover)):
+                self.show_remote(r)
+            self.playbtn.glyph = ui.PAUSE if r.playing else ui.PLAY
+            self.playbtn.setToolTip(f"Play / pause {r.app}")
+            self.playbtn.update()
+            self.wake()
+        elif self.remote_shown:
+            self.remote_shown = None
+            self.playbtn.setToolTip("Play / pause")
+            item = next((i for i in self.items if i.path == self.current), None)
+            if item:
+                self.show_now(item)
+                self.wave.load(self.local_peaks)
+                dur = self.player.duration()
+                self.t_now.setText(clock(int(self.position())))
+                self.t_end.setText(clock(dur) if dur > 0 else "0:00")
+            else:
+                self.now.setText("Nothing playing")
+                self.nowsub.setText("")
+                self.nowart.clear()
+                self.wave.clear()
+                self.t_now.setText("0:00")
+                self.t_end.setText("0:00")
+            self.playbtn.glyph = ui.PAUSE if self.playing() else ui.PLAY
+            self.playbtn.update()
+            self.wake()
+
+    def show_remote(self, t):
+        self.remote_shown = (t.key, len(t.cover))
+        self.now.setText(self.now.fontMetrics().elidedText(t.title, Qt.ElideRight, 194))
+        self.now.setToolTip(f"{t.label}  ({t.app})")
+        sub = f"{t.app}  ·  {t.artist}" if t.artist else t.app
+        self.nowsub.setText(self.nowsub.fontMetrics().elidedText(sub, Qt.ElideRight, 194))
+        pm = QPixmap()
+        art = pm.loadFromData(t.cover) if t.cover else False
+        self.nowart.setPixmap(rounded(pm, 60, 60, 12) if art else ui.tile_pixmap(t.title, 60, 60, 12, 20))
+        # no waveform for someone else's audio: an even strip that still shows progress
+        rng = random.Random(t.key)
+        self.wave.load(bytes(int(150 + 50 * math.sin(i / 9) + rng.randint(-25, 25)) for i in range(700)))
+        key = ("remote", t.key, len(t.cover))
+        if key not in self.looks:
+            self.looks[key] = (ui.wash_from(pm), ui.accent_from(pm)) if art else (None, None)
+        wash, color = self.looks[key]
+        if color is None:
+            h, s, l, _ = ui.tile_color(t.title).getHslF()
+            color = QColor.fromHslF(max(0, h), max(0.65, s), 0.68)
+        if not (self.lamp[0] is wash and self.lamp_to == color and self.back):
+            self.lamp, self.lamp_from, self.lamp_to = (wash, color), QColor(self.accent), color
+            self.back_old = self.back
+            self.back = ui.ambient(self.size(), wash, color)
+            self.fader.stop()
+            self.fader.start()
 
     def show_heard(self):
         shown = self.heard[:2]
@@ -1756,18 +2007,28 @@ class Window(QWidget):
         self.lib.save_settings()
         self.hide()
         e.ignore()
-        if self.update_state[0] == "staged" and not self.jobs:
-            QTimer.singleShot(400, lambda: self.restart_app(hidden=True))  # nobody is looking: update now
+        QTimer.singleShot(1500, self.update_if_idle)
+
+    def tint_labels(self, root):
+        """Labels styled from the stylesheet can't follow the accent by themselves: give them the tint."""
+        soft, dim = ui.css_color(ui.soft()), ui.css_color(ui.dim())
+        for lab in root.findChildren(QLabel):
+            color = {"dim": dim, "section": dim, "plus": dim, "soft": soft, "artist": soft}.get(lab.objectName())
+            if color:
+                lab.setStyleSheet(f"color:{color};")
+        if root is self:
+            self.search_icon.setStyleSheet(f"font-family:'{ui.ICONS}'; font-size:16px; color:{dim};")
+            pal = self.search.palette()
+            pal.setColor(QPalette.PlaceholderText, ui.dim())
+            self.search.setPalette(pal)
+            for w in (self.list.viewport(), self.rail.viewport(), self.header, self.details):
+                w.update()
 
     # ---- settings and updates ----------------------------------------------
     def open_settings(self, *_):
         if not self.settings_dialog:
             self.settings_dialog = SettingsDialog(self)
-        self.settings_dialog.folder.setText(str(L.ROOT))
-        self.settings_dialog.autostart.blockSignals(True)
-        self.settings_dialog.autostart.setChecked(STARTUP.exists())
-        self.settings_dialog.autostart.blockSignals(False)
-        self.settings_dialog.show_state()
+        self.settings_dialog.refresh()
         self.settings_dialog.show()
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()
@@ -1803,13 +2064,24 @@ class Window(QWidget):
         self.update_state = (status, text)
         if self.settings_dialog:
             self.settings_dialog.show_state()
-        if status == "staged" and was != (status, text):
-            if self.isVisible():
-                self.say(f"Stash {text} is ready. It installs itself next time you hide Stash.", 10000)
-            elif not self.jobs:
-                self.restart_app(hidden=True)
+        self.settings_btn.badge = status == "staged"
+        self.settings_btn.update()
+        if status == "staged":
+            self.quiet_timer.start()
+            self.update_if_idle()
+
+    def idle(self):
+        """Nobody is using Stash right now: hidden, silent, nothing downloading or being made."""
+        busy = self.playing() or self.wanted or self.seek_after or any(j.isRunning() for j in self.jobs)
+        dialogs = self.settings_dialog and self.settings_dialog.isVisible()
+        return not self.isVisible() and not busy and not dialogs
+
+    def update_if_idle(self):
+        if self.update_state[0] == "staged" and self.idle():
+            self.restart_app(hidden=True)
 
     def restart_app(self, hidden=False):
+        self.save_resume()
         self.lib.save_settings()
         if self.tray:
             self.tray.hide()
@@ -1817,6 +2089,48 @@ class Window(QWidget):
             self.server.close()  # or the new copy would think this one is still running
         updater.relaunch(["--hidden"] if hidden else [])
         os._exit(0)
+
+    # ---- coming back exactly as we were after a restart -----------------------
+    RESUME = L.DATA / "resume.json"
+
+    def save_resume(self):
+        rows = self.selected()
+        state = {"time": time.time(), "current": self.current, "pos": self.position() * self.media_tempo,
+                 "view": list(self.view_key), "selected": rows[0].path if rows else None,
+                 "search": self.search.text(), "scroll": self.list.verticalScrollBar().value(),
+                 "geometry": bytes(self.saveGeometry()).hex()}
+        try:
+            self.RESUME.write_text(json.dumps(state), "utf-8")
+        except OSError:
+            pass
+
+    def resume(self):
+        try:
+            state = json.loads(self.RESUME.read_text("utf-8"))
+            self.RESUME.unlink()
+        except (OSError, ValueError):
+            return
+        if time.time() - state.get("time", 0) > 3600:
+            return
+        try:
+            self.restoreGeometry(QByteArray.fromHex(state["geometry"].encode()))
+            how, what = state["view"]
+            key = (how, tuple(what) if isinstance(what, list) else what)
+            for n in range(self.rail.count()):
+                if self.rail.item(n).data(RailRow.KEY) == key:
+                    self.rail.setCurrentRow(n)
+            if state.get("search"):
+                self.search.setText(state["search"])
+            rows = self.model.rows
+            pick = next((n for n, i in enumerate(rows) if i.path == state.get("selected")), None)
+            if pick is not None:
+                self.list.setCurrentIndex(self.model.index(pick))
+            QTimer.singleShot(0, lambda: self.list.verticalScrollBar().setValue(state.get("scroll", 0)))
+            item = next((i for i in self.items if i.path == state.get("current")), None)
+            if item:
+                self.play(item, at=state.get("pos", 0), autoplay=False)  # right where it was, waiting for Space
+        except Exception:
+            pass
 
     def move_library(self, *_):
         chosen = QFileDialog.getExistingDirectory(self if self.isVisible() else None, "Choose your library folder",
@@ -1830,18 +2144,33 @@ class Window(QWidget):
 STARTUP = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup/Stash.lnk"
 
 
-def set_autostart(on):
-    if not on:
-        STARTUP.unlink(missing_ok=True)
-        return
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
-    def q(s):
-        return "'" + str(s).replace("'", "''") + "'"
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
-    script = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut({q(STARTUP)});$s.TargetPath={q(pythonw)};"
-              f"$s.Arguments={q(chr(34) + str(Path(__file__).resolve()) + chr(34) + ' --hidden')};"
-              f"$s.WorkingDirectory={q(L.APP)};$s.IconLocation={q(L.APP / 'stash.ico')};$s.Save()")
-    subprocess.run(["powershell", "-NoProfile", "-Command", script], creationflags=subprocess.CREATE_NO_WINDOW)
+
+def autostart_on():
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, "Stash")
+        return True
+    except OSError:
+        return STARTUP.exists()  # older versions used a Startup-folder shortcut
+
+
+def set_autostart(on):
+    """A Run entry in the registry: instant, unlike making a shortcut (which needed PowerShell)."""
+    import winreg
+    STARTUP.unlink(missing_ok=True)
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+        if on:
+            pythonw = Path(sys.executable).with_name("pythonw.exe")
+            exe = pythonw if pythonw.exists() else Path(sys.executable)
+            winreg.SetValueEx(k, "Stash", 0, winreg.REG_SZ, f'"{exe}" "{Path(__file__).resolve()}" --hidden')
+        else:
+            try:
+                winreg.DeleteValue(k, "Stash")
+            except OSError:
+                pass
 
 
 def first_run():

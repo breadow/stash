@@ -5,7 +5,7 @@ Windows already collects this for the volume flyout, so no logins or browser add
 import asyncio
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
@@ -33,6 +33,17 @@ class Track:
     duration: float
     playing: bool
     cover: bytes = field(default=b"", repr=False)
+    app_id: str = ""
+    position: float = 0.0  # seconds, as of `updated`
+    updated: float = 0.0  # time.time() of that position
+    can_seek: bool = False
+    can_next: bool = False
+    can_prev: bool = False
+
+    def now(self):
+        """Where the song is this instant: players only report now and then, so run the clock in between."""
+        pos = self.position + (max(0.0, time.time() - self.updated) if self.playing and self.updated else 0.0)
+        return min(pos, self.duration) if self.duration else pos
 
     @property
     def key(self):
@@ -55,6 +66,13 @@ class Listener(QThread):
     def __init__(self):
         super().__init__()
         self.active, self.wanted, self.covers = False, False, {}
+        self.commands, self.poke = [], False
+        self.listen_always = False  # keep reading while hidden (when Stash is the remote for something)
+
+    def send(self, app_id, action, value=None):
+        """play_pause / next / previous / pause / seek (seconds), for the player with this app id."""
+        self.commands.append((app_id, action, value))
+        self.poke = True
 
     def run(self):
         try:
@@ -67,20 +85,43 @@ class Listener(QThread):
         manager, last, polled = await Manager.request_async(), None, 0.0
         while True:
             now = time.monotonic()
-            if self.wanted or (self.active and now - polled > 1.2):
-                polled = now
+            while self.commands:
+                await self.command(manager, *self.commands.pop(0))
+            if self.wanted or self.poke or ((self.active or self.listen_always) and now - polled > 1.0):
+                polled, self.poke = now, False
                 try:
                     tracks = await self.read(manager)
                 except Exception:
                     tracks = []  # a player closed while we were reading it
-                state = [(t.key, t.playing, len(t.cover)) for t in tracks]
+                state = [(t.key, t.playing, len(t.cover), round(t.position), t.can_seek, t.can_next) for t in tracks]
                 if self.wanted:
                     self.wanted = False
                     self.snapshot.emit(tracks)
                 if state != last:
                     last = state
                     self.changed.emit(tracks)
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.1)
+
+    async def command(self, manager, app_id, action, value):
+        for s in manager.get_sessions():
+            if s.source_app_user_model_id != app_id:
+                continue
+            try:
+                if action == "play_pause":
+                    await s.try_toggle_play_pause_async()
+                elif action == "pause":
+                    await s.try_pause_async()
+                elif action == "next":
+                    await s.try_skip_next_async()
+                elif action == "previous":
+                    await s.try_skip_previous_async()
+                elif action == "seek":
+                    await s.try_change_playback_position_async(int(value * 10_000_000))  # 100 ns steps
+            except Exception:
+                pass
+            await asyncio.sleep(0.15)  # give the player a moment before we read its new state
+            self.poke = True
+            return
 
     async def read(self, manager):
         out = []
@@ -88,8 +129,11 @@ class Listener(QThread):
             try:
                 app_id = s.source_app_user_model_id.lower()
                 p = await s.try_get_media_properties_async()
-                end = s.get_timeline_properties().end_time.total_seconds()
-                playing = int(s.get_playback_info().playback_status) == 4
+                tl = s.get_timeline_properties()
+                end = tl.end_time.total_seconds()
+                info = s.get_playback_info()
+                playing = int(info.playback_status) == 4
+                ctl = info.controls
             except Exception:
                 continue
             app = next((name for key, name in APPS if key in app_id), s.source_app_user_model_id.split(".")[0][:18])
@@ -98,6 +142,16 @@ class Listener(QThread):
                 continue
             artist = re.sub(r"\s*-\s*Topic$", "", (p.artist or "").strip())
             t = Track(app, title, artist, p.album_title or "", end, playing)
+            t.app_id = s.source_app_user_model_id
+            try:
+                t.position = tl.position.total_seconds()
+                t.updated = tl.last_updated_time.timestamp()
+                if t.updated < 946684800:  # never set: treat the position as current
+                    t.updated = time.time()
+                t.can_seek = bool(ctl.is_playback_position_enabled) and end > 0
+                t.can_next, t.can_prev = bool(ctl.is_next_enabled), bool(ctl.is_previous_enabled)
+            except Exception:
+                pass
             t.cover = await self.cover(t.key, p.thumbnail)
             out.append(t)
         # what you can hear first; a music app wins a tie with a browser tab
@@ -160,14 +214,18 @@ def score(track, hit):
 
 
 def find(track):
-    """Matching uploads as [(url, title)], most convincing first. Empty when nothing is convincing."""
+    """(matching uploads as [(url, title)] most convincing first, loose). Empty when nothing is convincing.
+
+    loose: nothing had the length the player reported, so the match is on exact title and artist alone.
+    Browsers get the length wrong for some songs (a locked SoundCloud track only plays a 30 second preview),
+    and that alone shouldn't stop the real song from being found."""
     import yt_dlp
     opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True, "noprogress": True}
     query = track.label if not (track.browser and track.artist.lower() in track.title.lower()) else track.title
     searches = [f"ytsearch10:{query}", f"scsearch6:{query}"]
     if not track.browser:
         searches.insert(1, f"ytsearch8:{query} official audio")
-    found, errors = {}, 0
+    found, errors, seen = {}, 0, []
     for search in searches:
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -175,6 +233,7 @@ def find(track):
         except Exception:
             errors += 1
             continue
+        seen += [(search, rank, hit) for rank, hit in enumerate(hits) if hit]
         for rank, hit in enumerate(hits):
             s = score(track, hit) if hit else None
             if s is None or s < 2.5:
@@ -189,7 +248,19 @@ def find(track):
             break
     if errors == len(searches):
         raise RuntimeError("Couldn't reach YouTube or SoundCloud.")
-    return [(u, v[1]) for u, v in sorted(found.items(), key=lambda kv: -kv[1][0])]
+    loose = False
+    if not found and track.duration:
+        loose = True
+        blind = replace(track, duration=0)  # with no length, score() wants the exact title by the same artist
+        for search, rank, hit in seen:
+            s = score(blind, hit)
+            if s is None or s < 4.5 or (hit.get("duration") or 0) < 60:  # never a preview or a snippet
+                continue
+            s -= 0.1 * rank + (1.5 if search.startswith("sc") else 0)  # SoundCloud copies are often locked too
+            url = hit.get("webpage_url") or hit.get("url")
+            if url and s > found.get(url, (-9,))[0]:
+                found[url] = (s, hit.get("title") or "")
+    return [(u, v[1]) for u, v in sorted(found.items(), key=lambda kv: -kv[1][0])], loose
 
 
 class Grab(Download):
@@ -203,7 +274,7 @@ class Grab(Download):
         t = self.track
         try:
             self.progress.emit("Finding the song")
-            hits = find(t)
+            hits, loose = find(t)
         except Exception as e:
             self.failed.emit(str(e)[:200])
             return
@@ -221,7 +292,7 @@ class Grab(Download):
                     self.extra["art"] = art
             except Exception:
                 pass
-        self.expect, problem = t.duration, None
+        self.expect, problem = (0 if loose else t.duration), None
         for url, _ in hits[:3]:
             self.url = url
             try:

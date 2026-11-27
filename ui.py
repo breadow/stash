@@ -5,10 +5,10 @@ import os
 import random
 import time
 
-from PyQt5.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
+from PyQt5.QtCore import QEasingCurve, QPointF, QRect, QRectF, QSize, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import (QBrush, QColor, QFont, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                          QRadialGradient)
-from PyQt5.QtWidgets import (QFrame, QPushButton, QProxyStyle, QSizePolicy, QSlider, QStyle, QStyledItemDelegate,
+from PyQt5.QtWidgets import (QAbstractButton, QComboBox, QFrame, QListView, QPushButton, QProxyStyle, QSizePolicy, QSlider, QStyle, QStyledItemDelegate,
                              QWidget)
 
 import library as L
@@ -80,10 +80,18 @@ QPushButton#primary {{{{ background:{ACCENT}; color:#0c1a16; font-family:'{{SEMI
 QPushButton#primary:hover {{{{ background:#9ae6d1; }}}}
 QPushButton#quiet {{{{ background:transparent; color:{SOFT}; }}}}
 QPushButton#quiet:hover {{{{ background:rgba(228,92,92,46); color:#ffb4ae; }}}}
-QComboBox {{{{ background:rgba(255,255,255,20); border:none; border-radius:16px; padding:7px 12px; min-width:110px; }}}}
-QComboBox::drop-down {{{{ border:none; width:24px; }}}}
+QComboBox {{{{ background:rgba(255,255,255,20); border:1px solid rgba(255,255,255,26); border-radius:16px;
+              padding:7px 34px 7px 14px; min-width:110px; }}}}
+QComboBox:hover {{{{ background:rgba(255,255,255,34); }}}}
+QComboBox:disabled {{{{ color:{DIM}; background:rgba(255,255,255,10); }}}}
+QComboBox::drop-down {{{{ border:none; width:30px; }}}}
+QComboBox::down-arrow {{{{ image:none; width:0; height:0; }}}}
 QComboBox QLineEdit {{{{ border:none; background:transparent; padding:0; }}}}
-QComboBox QAbstractItemView {{{{ background:{RAISED}; border:1px solid {LINE}; selection-background-color:#343942; }}}}
+QComboBox QAbstractItemView {{{{ background:{RAISED}; border:1px solid rgba(255,255,255,30); border-radius:12px; padding:6px;
+                               outline:none; }}}}
+QComboBox QAbstractItemView::item {{{{ padding:8px 12px; border-radius:8px; min-height:18px; color:{SOFT}; }}}}
+QComboBox QAbstractItemView::item:hover {{{{ background:rgba(255,255,255,22); color:{TEXT}; }}}}
+QComboBox QAbstractItemView::item:selected {{{{ background:rgba(255,255,255,30); color:{TEXT}; }}}}
 QMenu {{{{ background:{RAISED}; border:1px solid {LINE}; padding:6px; }}}}
 QMenu::item {{{{ padding:7px 26px 7px 14px; border-radius:6px; }}}}
 QMenu::item:selected {{{{ background:#343942; }}}}
@@ -115,9 +123,41 @@ QCheckBox::indicator {{{{ width:16px; height:16px; border-radius:5px; border:1px
 QCheckBox::indicator:checked {{{{ background:{ACCENT}; border-color:{ACCENT}; }}}}
 QLabel#toast {{{{ background:rgba(18,20,26,238); border:1px solid rgba(255,255,255,40); border-radius:15px;
                  padding:7px 16px; color:{TEXT}; }}}}
+QLabel#dialoghead {{{{ font-family:'{{HEAD}}','Segoe UI'; font-size:28px; font-weight:{{BOLD}}; }}}}
+QLabel#section {{{{ font-family:'{{SEMI}}'; font-size:11px; color:{DIM}; }}}}
+QLabel#settitle {{{{ font-family:'{{MEDIUM}}'; font-size:14px; color:{TEXT}; }}}}
+QLabel#key {{{{ font-family:'{{SEMI}}'; font-size:11px; color:{TEXT}; background:rgba(255,255,255,18);
+               border:1px solid rgba(255,255,255,44); border-bottom:2px solid rgba(255,255,255,30); border-radius:6px;
+               padding:2px 7px; }}}}
+QLabel#plus {{{{ font-size:11px; }}}}
 QLabel#fxhead {{{{ font-family:'{{BIG}}','Segoe UI'; font-size:17px; }}}}
 QLabel#fxvalue {{{{ font-family:'{{MEDIUM}}'; color:{TEXT}; }}}}
 """
+
+
+
+# Secondary text takes a little of the cover's colour, so it sits in the light instead of on top of it.
+_TINT = {"soft": QColor(SOFT), "dim": QColor(DIM)}
+
+
+def soft():
+    return QColor(_TINT["soft"])
+
+
+def dim():
+    return QColor(_TINT["dim"])
+
+
+def set_tint(accent):
+    white = QColor("#ffffff")
+    s, d = mix(white, accent, 0.26), mix(white, accent, 0.34)
+    s.setAlpha(222)
+    d.setAlpha(158)
+    _TINT["soft"], _TINT["dim"] = s, d
+
+
+def css_color(c):
+    return f"rgba({c.red()},{c.green()},{c.blue()},{c.alpha()})"
 
 
 def size_text(n):
@@ -451,7 +491,7 @@ class Header(QWidget):
         for k, label, x, w, right in self.cols():
             on = k == key
             p.setFont(ui_font(12, QFont.DemiBold if on else QFont.Normal))
-            p.setPen(QColor(TEXT if on or k == self.hover else DIM))
+            p.setPen((QColor(TEXT) if on or k == self.hover else dim()))
             text = label + (("  ↓" if down else "  ↑") if on else "")
             p.drawText(QRect(x, 0, w - 10 if not right else w, self.height()),
                        Qt.AlignVCenter | (Qt.AlignRight if right else Qt.AlignLeft), text)
@@ -489,7 +529,7 @@ class Row(QStyledItemDelegate):
         else:
             p.fillPath(rounded_path(box, 9), QColor(RAISED))
             p.setFont(ui_font(17, family=ICONS))
-            p.setPen(QColor(DIM))
+            p.setPen(dim())
             p.drawText(box, Qt.AlignCenter, KIND_ICON.get(item.kind, KIND_ICON["Files"]))
         playing = active and win.playing()
         playable = is_audio(item.path) or is_video(item.path)
@@ -525,7 +565,7 @@ class Row(QStyledItemDelegate):
                 p.setPen(win.accent if active else QColor(TEXT))
             else:
                 p.setFont(ui_font(13))
-                p.setPen(QColor(SOFT if key in ("artist", "album") else DIM))
+                p.setPen((soft() if key in ("artist", "album") else dim()))
             p.drawText(r, Qt.AlignVCenter | (Qt.AlignRight if right else Qt.AlignLeft),
                        p.fontMetrics().elidedText(values[key], Qt.ElideRight, r.width()))
         p.restore()
@@ -559,15 +599,15 @@ class RailRow(QStyledItemDelegate):
             p.fillPath(rounded_path(r, 12), QColor(255, 255, 255, 16))
         if top:
             p.setFont(ui_font(15, family=ICONS))
-            p.setPen(self.win.accent if picked else QColor(SOFT))
+            p.setPen(self.win.accent if picked else soft())
             p.drawText(QRect(r.left() + 10, r.top(), 22, r.height()), Qt.AlignCenter, index.data(self.ICON))
         cr = QRect(r.right() - 48, r.top(), 38, r.height())
         if count is not None:
             p.setFont(ui_font(12))
-            p.setPen(QColor(DIM))
+            p.setPen(dim())
             p.drawText(cr, Qt.AlignVCenter | Qt.AlignRight, str(count))
         p.setFont(ui_font(14 if top else 13, QFont.Medium if top else QFont.Normal))
-        p.setPen(QColor(TEXT if picked or top else SOFT))
+        p.setPen((QColor(TEXT) if picked or top else soft()))
         tr = QRect(r.left() + 42, r.top(), cr.left() - r.left() - 42 + (12 if count is not None else 44), r.height())
         p.drawText(tr, Qt.AlignVCenter | Qt.AlignLeft,
                    p.fontMetrics().elidedText(index.data(Qt.DisplayRole), Qt.ElideRight, tr.width()))
@@ -587,7 +627,7 @@ class IconButton(QPushButton):
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        color = QColor(SOFT)
+        color = soft()
         if self.disc:
             mid, edge = QPointF(self.rect().center()) + QPointF(0.5, 0.5), self.width() / 2
             glow_spot(p, mid, edge, self.disc, min(255, 90 + 165 * self.pulse + (40 if self.underMouse() else 0)))
@@ -671,7 +711,7 @@ class ListenRow(QWidget):
         p.drawText(QRect(60, 10, w, 19), Qt.AlignVCenter, p.fontMetrics().elidedText(t.title, Qt.ElideRight, w))
         sub = self.text if self.state in ("busy", "failed") else f"{t.app}  ·  {t.artist}" if t.artist else t.app
         p.setFont(ui_font(12))
-        p.setPen(QColor("#ffb4ae") if self.state == "failed" else self.color if self.state == "busy" else QColor(DIM))
+        p.setPen(QColor("#ffb4ae") if self.state == "failed" else self.color if self.state == "busy" else dim())
         p.drawText(QRect(60, 29, w, 18), Qt.AlignVCenter, p.fontMetrics().elidedText(sub, Qt.ElideRight, w))
         p.setOpacity(1)
         mid = QPointF(self.width() - 24, self.height() / 2)
@@ -871,6 +911,111 @@ class _JumpStyle(QProxyStyle):
         if hint == QStyle.SH_Slider_AbsoluteSetButtons:
             return Qt.LeftButton  # a click puts the handle right there, and the drag carries on from it
         return super().styleHint(hint, option, widget, data)
+
+
+class Toggle(QAbstractButton):
+    """On/off switch that slides."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setFixedSize(46, 26)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.color = QColor(ACCENT)
+        self.pos_ = 0.0
+        self.slide = QVariantAnimation(self, duration=160)
+        self.slide.setEasingCurve(QEasingCurve.OutCubic)
+        self.slide.valueChanged.connect(self._moved)
+        self.toggled.connect(self._go)
+
+    def _moved(self, v):
+        self.pos_ = float(v)
+        self.update()
+
+    def _go(self, on):
+        self.slide.stop()
+        self.slide.setStartValue(self.pos_)
+        self.slide.setEndValue(1.0 if on else 0.0)
+        self.slide.start()
+
+    def set_quietly(self, on):
+        self.blockSignals(True)
+        self.setChecked(on)
+        self.blockSignals(False)
+        self.slide.stop()
+        self.pos_ = 1.0 if on else 0.0
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        t = self.pos_
+        if t > 0.02:
+            glow_spot(p, QPointF(r.right() - 10, r.center().y()), 24, self.color, 90 * t)
+        p.setPen(QPen(mix(QColor(255, 255, 255, 70), self.color, t), 1))
+        p.setBrush(mix(QColor(255, 255, 255, 22), self.color, t))
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        d = r.height() - 6
+        x = r.left() + 3 + t * (r.width() - d - 6)
+        p.setPen(Qt.NoPen)
+        p.setBrush(mix(QColor(SOFT), QColor("#101214"), t))
+        p.drawEllipse(QRectF(x, r.top() + 3, d, d))
+
+    def sizeHint(self):
+        return QSize(46, 26)
+
+
+class Dropdown(QComboBox):
+    """Combo box that looks like one: a chevron, and a roomy rounded menu."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setView(QListView())  # lets the stylesheet pad the menu entries
+        self.view().window().setWindowFlags(Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setMaxVisibleItems(12)
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        p = QPainter(self)
+        p.setFont(ui_font(10, family=ICONS))
+        p.setPen((soft() if self.isEnabled() else dim()))
+        p.drawText(QRect(self.width() - 30, 0, 18, self.height()), Qt.AlignCenter, chr(0xE70D))
+
+
+class SideButton(QPushButton):
+    """Flat sidebar entry with an icon, for things that aren't places (Settings)."""
+
+    def __init__(self, glyph, text):
+        super().__init__(text)
+        self.glyph = glyph
+        self.color = QColor(ACCENT)
+        self.badge = False  # a little dot: something is waiting in there
+        self.setFixedHeight(40)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0, 1, 0, -1)
+        hover = self.underMouse()
+        if hover:
+            p.fillPath(rounded_path(r, 12), QColor(255, 255, 255, 16))
+        p.setFont(ui_font(15, family=ICONS))
+        p.setPen(self.color if hover else soft())
+        p.drawText(QRect(10, 0, 22, self.height()), Qt.AlignCenter, self.glyph)
+        if self.badge:
+            glow_spot(p, QPointF(29, 13), 9, self.color, 160)
+            p.setPen(Qt.NoPen)
+            p.setBrush(mix(self.color, QColor("#ffffff"), 0.3))
+            p.drawEllipse(QPointF(29, 13), 3.2, 3.2)
+        p.setFont(ui_font(14, QFont.Medium))
+        p.setPen((QColor(TEXT) if hover else soft()))
+        p.drawText(QRect(42, 0, self.width() - 50, self.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text())
 
 
 class JumpSlider(QSlider):
