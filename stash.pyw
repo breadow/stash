@@ -1,0 +1,1955 @@
+"""Stash - quick-access library for songs, videos, sound effects and edit files."""
+import ctypes
+import math
+import os
+import subprocess
+import sys
+import time
+import traceback
+from ctypes import wintypes
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
+os.environ["QT_MULTIMEDIA_PREFERRED_PLUGINS"] = "windowsmediafoundation"  # DirectShow can't open most MP4s
+
+
+def refresh_path():
+    """Pick up tools installed since this login (ffmpeg, deno): Explorer hands apps a stale PATH."""
+    import winreg
+    have = os.environ.get("PATH", "").split(os.pathsep)
+    extra = [os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Links")]
+    for root, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                      (winreg.HKEY_CURRENT_USER, "Environment")):
+        try:
+            with winreg.OpenKey(root, key) as k:
+                extra += winreg.QueryValueEx(k, "Path")[0].split(os.pathsep)
+        except OSError:
+            pass
+    low = {h.lower().rstrip("\\") for h in have}
+    add = [os.path.expandvars(e) for e in extra if e and os.path.expandvars(e).lower().rstrip("\\") not in low]
+    os.environ["PATH"] = os.pathsep.join(have + [a for a in add if os.path.isdir(a)])
+
+
+refresh_path()
+
+import updater  # noqa: E402  (before anything else, so a downloaded update is in place first)
+try:
+    if updater.apply_staged():
+        updater.relaunch()
+        sys.exit(0)
+except Exception:
+    pass  # a failed update must never stop Stash from starting
+
+from PyQt5.QtCore import (QAbstractListModel, QAbstractNativeEventFilter, QEvent, QEventLoop, QFile,
+                          QFileSystemWatcher, QMimeData, QModelIndex, QEasingCurve, QPoint, QPropertyAnimation, QSize, Qt,
+                          QThread, QThreadPool, QTimer, QUrl, QVariantAnimation, pyqtSignal)
+from PyQt5 import sip
+from PyQt5.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
+from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
+from PyQt5.QtMultimediaWidgets import QVideoWidget
+from PyQt5.QtNetwork import QLocalServer, QLocalSocket
+from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout,
+                             QInputDialog, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu,
+                             QMessageBox, QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget)
+
+import fx as FX
+import library as L
+import listening
+import meta as M
+import ui
+from ui import (FxPanel, Details, Glass, Header, IconButton, ListenRow, RailRow, Row, Wave, age_text, app_icon, clock, dark_titlebar,
+                is_audio, is_video, rounded, size_text)
+from workers import CopyThread, Download, ScanThread, Signals, ThumbJob, WaveJob
+
+SERVER = "stash-library-" + os.environ.get("USERNAME", "user") + (
+    "-" + str(abs(hash(os.environ["STASH_DATA"])) % 10**8) if os.environ.get("STASH_DATA") else "")
+
+
+class InfoDialog(QDialog):
+    """Pick the right song from a catalogue search, or paste a link."""
+
+    def __init__(self, win, item):
+        super().__init__(win)
+        self.hits, self.choice, self.thread = [], None, None
+        self.setWindowTitle("Find song info")
+        dark_titlebar(self)
+        self.resize(520, 520)
+        box = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.query = QLineEdit((win.artist(item) + " " + win.title(item)).strip())
+        self.query.setPlaceholderText("Artist and title, or a Spotify / SoundCloud / YouTube link")
+        go = QPushButton("Search")
+        go.clicked.connect(self.search)
+        self.query.returnPressed.connect(self.search)
+        top.addWidget(self.query, 1)
+        top.addWidget(go)
+        box.addLayout(top)
+        self.list = QListWidget()
+        self.list.setIconSize(QSize(48, 48))
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setTextElideMode(Qt.ElideRight)
+        self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.list.itemDoubleClicked.connect(lambda *_: self.use())
+        box.addWidget(self.list, 1)
+        bottom = QHBoxLayout()
+        self.note = QLabel("", objectName="dim")
+        use = QPushButton("Use this", objectName="primary")
+        use.clicked.connect(self.use)
+        for b in (go, use):
+            b.setAutoDefault(False)
+        bottom.addWidget(self.note, 1)
+        bottom.addWidget(use)
+        box.addLayout(bottom)
+        self.search()
+
+    def search(self, *_):
+        if self.thread and self.thread.isRunning():
+            return
+        self.note.setText("Searching")
+        self.list.clear()
+        self.thread = M.LookupThread(self.query.text())
+        self.thread.found.connect(self.show_hits)
+        self.thread.start()
+
+    def show_hits(self, hits, problem):
+        self.hits = hits
+        self.note.setText(problem)
+        for h in hits:
+            length = f"   {h['duration'] // 60}:{h['duration'] % 60:02d}" if h["duration"] else ""
+            it = QListWidgetItem(f"{h['title']}{length}\n{h['artist']}" + (f"  ·  {h['album']}" if h["album"] else ""))
+            pm = QPixmap()
+            if pm.loadFromData(h.pop("bytes", b"")):
+                it.setIcon(QIcon(rounded(pm, 48, 48, 4)))
+            self.list.addItem(it)
+        if hits:
+            self.list.setCurrentRow(0)
+
+    def use(self):
+        if 0 <= self.list.currentRow() < len(self.hits):
+            self.choice = self.hits[self.list.currentRow()]
+            self.accept()
+
+    def done(self, code):
+        if self.thread:
+            self.thread.wait(20000)
+        super().done(code)
+
+
+class Model(QAbstractListModel):
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        if role == Qt.UserRole:
+            return self.rows[index.row()]
+        if role in (Qt.DisplayRole, Qt.AccessibleTextRole):
+            return self.rows[index.row()].title
+        if role == Qt.ToolTipRole:
+            return self.rows[index.row()].path
+
+    def flags(self, index):
+        return Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled
+
+    def set_rows(self, rows):
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
+    def mimeTypes(self):
+        return ["text/uri-list"]
+
+    def mimeData(self, indexes):
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(self.rows[i.row()].path) for i in indexes])
+        return mime
+
+    def supportedDragActions(self):
+        return Qt.CopyAction  # dragging out never moves the library file
+
+
+class HotkeyFilter(QAbstractNativeEventFilter):
+    def __init__(self, callbacks):
+        super().__init__()
+        self.callbacks = callbacks
+
+    def nativeEventFilter(self, kind, message):
+        if bytes(kind) == b"windows_generic_MSG":
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == 0x0312 and msg.wParam in self.callbacks:
+                QTimer.singleShot(0, self.callbacks[msg.wParam])
+                return True, 0
+        return False, 0
+
+
+def register_hotkey(text, number=0xB17):
+    mods = {"alt": 1, "ctrl": 2, "shift": 4, "win": 8}
+    value, vk = 0x4000, None  # 0x4000: no auto-repeat
+    for part in text.lower().replace(" ", "").split("+"):
+        if part in mods:
+            value |= mods[part]
+        elif part == "space":
+            vk = 0x20
+        elif len(part) == 1 and part.isalnum():
+            vk = ord(part.upper())
+        elif part[:1] == "f" and part[1:].isdigit():
+            vk = 0x6F + int(part[1:])
+    return bool(vk and value & 0xF and ctypes.windll.user32.RegisterHotKey(None, number, value, vk))
+
+
+class UpdateCheck(QThread):
+    done = pyqtSignal(str, str)
+
+    def run(self):
+        self.done.emit(*updater.check())
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("Settings")
+        self.setMinimumWidth(520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(8)
+
+        def heading(text):
+            lab = QLabel(text, objectName="big")
+            lay.addSpacing(6)
+            lay.addWidget(lab)
+
+        heading("Library")
+        row = QHBoxLayout()
+        self.folder = QLabel(str(L.ROOT), objectName="soft")
+        self.folder.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        row.addWidget(self.folder, 1)
+        change = QPushButton("Change…")
+        change.clicked.connect(win.move_library)
+        row.addWidget(change)
+        lay.addLayout(row)
+        self.autostart = QCheckBox("Start Stash with Windows (hidden, ready on the hotkey)")
+        self.autostart.setChecked(STARTUP.exists())
+        self.autostart.toggled.connect(set_autostart)
+        lay.addWidget(self.autostart)
+
+        heading("Updates")
+        lay.addWidget(QLabel(f"You have Stash {updater.current_version()}", objectName="dim"))
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Check for updates"))
+        self.freq = QComboBox()
+        for label, minutes in updater.FREQUENCIES:
+            self.freq.addItem(label, minutes)
+        self.freq.setCurrentIndex(max(0, self.freq.findData(win.update_minutes())))
+        self.freq.currentIndexChanged.connect(lambda _: win.set_update_minutes(self.freq.currentData()))
+        row.addWidget(self.freq)
+        row.addStretch()
+        self.check = QPushButton("Check now")
+        self.check.clicked.connect(win.check_updates)
+        row.addWidget(self.check)
+        lay.addLayout(row)
+        row = QHBoxLayout()
+        self.state = QLabel("", objectName="soft")
+        self.state.setWordWrap(True)
+        row.addWidget(self.state, 1)
+        self.restart_btn = QPushButton("Restart now", objectName="primary")
+        self.restart_btn.clicked.connect(lambda: win.restart_app(hidden=False))
+        row.addWidget(self.restart_btn)
+        lay.addLayout(row)
+        if updater.is_dev_copy():
+            for w in (self.freq, self.check):
+                w.setEnabled(False)
+        lay.addSpacing(10)
+        close = QPushButton("Done")
+        close.clicked.connect(self.accept)
+        lay.addWidget(close, 0, Qt.AlignRight)
+        self.show_state()
+
+    def show_state(self):
+        status, text = self.win.update_state
+        self.restart_btn.setVisible(status == "staged")
+        self.check.setText("Checking…" if status == "checking" else "Check now")
+        self.state.setText({
+            "staged": f"Stash {text} is downloaded. It installs itself next time Stash is hidden, or restart now.",
+            "latest": "You're up to date.",
+            "checking": "Looking for a newer version…",
+        }.get(status, text))
+
+
+class Window(QWidget):
+    def __init__(self, lib):
+        super().__init__()
+        self.lib, self.items, self.current = lib, [], None
+        self.jobs, self.thumbs, self.pending = [], {}, set()
+        self.meta, self.covers, self.meta_thread, self.tried = M.Meta(), {}, None, set()
+        self.probes, self.probed = [], {}
+        self.accent, self.looks = QColor(ui.ACCENT), {}
+        self.heard, self.grabs = [], {}
+        self.listener = listening.Listener()
+        self.listener.changed.connect(self.on_heard)
+        self.listener.snapshot.connect(self.on_snapshot)
+        self.notify = lambda title, text: None
+        self.muted = False
+        self.lamp, self.lamp_from, self.lamp_to = (None, QColor(ui.ACCENT)), QColor(ui.ACCENT), QColor(ui.ACCENT)
+        self.back, self.back_old, self.fade = None, None, 1.0
+        self.fader = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=520)
+        self.fader.setEasingCurve(QEasingCurve.OutCubic)
+        self.fader.valueChanged.connect(self.on_fade)
+        self.bars, self.over_cover, self.press = [0.0] * 5, False, None
+        self.bands, self.energy, self.at_ms, self.at_time, self.last_tick, self.frame = b"", 0.0, 0.0, 0.0, 0.0, 0
+        self.sort_by = tuple(lib.settings.get("sort") or ("", False))
+        self.view_key = ("kind", "Songs")
+        self.setObjectName("root")
+        self.fx = FX.full(lib.settings.get("fx"))
+        self.repeat = lib.settings.get("repeat") if lib.settings.get("repeat") in ("off", "one", "all") else "off"
+        self.media_tempo, self.fx_token, self.wanted, self.seek_after, self.fx_panel = 1.0, 0, None, None, None
+        self.server, self.tray, self.settings_dialog, self.updating = None, None, None, None
+        self.update_state = ("staged", updater.staged_version()) if updater.staged_version() else ("", "")
+        if updater.is_dev_copy():
+            self.update_state = ("dev", "This is your development copy, so it doesn't update itself. "
+                                        "Publish new versions with publish.py.")
+        self.setWindowTitle("Stash")
+        self.setAcceptDrops(True)
+        self.resize(1380, 820)
+        self.setMinimumSize(1120, 660)
+        self.pool = QThreadPool()
+        self.pool.setMaxThreadCount(3)
+        self.sig = Signals()
+        self.sig.thumb.connect(self.on_thumb)
+        self.sig.wave.connect(self.on_wave)
+        self.sig.fx.connect(self.on_fx)
+        self.sig.exported.connect(self.on_exported)
+        self.fx_timer = QTimer(self, singleShot=True, interval=260)  # wait for a dragged dial to settle
+        self.fx_timer.timeout.connect(self.reload_fx)
+        self.build()
+        self.make_player()
+        self.anim = QTimer(self, interval=15)
+        self.anim.setTimerType(Qt.PreciseTimer)
+        self.anim.timeout.connect(self.animate)
+        self.watcher = QFileSystemWatcher(self)
+        self.rescan_timer = QTimer(self, singleShot=True, interval=600)
+        self.rescan_timer.timeout.connect(self.rescan)
+        self.watcher.directoryChanged.connect(lambda *_: self.rescan_timer.start())
+        self.scanner, self.rescan_again = None, False
+        self.rescan()
+        self.listener.start()
+        self.update_timer = QTimer(self)
+        self.update_timer.timeout.connect(lambda: self.check_updates(quiet=True))
+        self.set_update_minutes(self.update_minutes(), save=False)
+        if self.update_minutes():
+            QTimer.singleShot(30_000, lambda: self.check_updates(quiet=True))  # soon after starting
+
+    # ---- layout ----------------------------------------------------------
+    def build(self):
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 10, 14, 14)
+        outer.setSpacing(12)
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        outer.addLayout(top, 1)
+
+        side = Glass()
+        side.setFixedWidth(244)
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(10, 12, 6, 10)
+        self.rail = QListWidget()
+        self.rail.setItemDelegate(RailRow(self))
+        self.rail.setMouseTracking(True)
+        self.rail.setFocusPolicy(Qt.NoFocus)
+        self.rail.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.rail.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.rail.currentItemChanged.connect(self.on_rail)
+        sl.addWidget(self.rail, 1)
+        self.listen_title = QLabel("Listening now", objectName="soft")
+        self.listen_title.setContentsMargins(10, 6, 0, 2)
+        self.listen_title.hide()
+        sl.addWidget(self.listen_title)
+        self.listen_rows = [ListenRow(), ListenRow()]
+        for row in self.listen_rows:
+            row.hide()
+            row.get.connect(self.grab)
+            row.show_it.connect(self.show_grabbed)
+            sl.addWidget(row)
+        top.addWidget(side)
+
+        mid = QVBoxLayout()
+        mid.setSpacing(8)
+        mid.setContentsMargins(4, 4, 4, 0)
+        top.addLayout(mid, 1)
+        self.search = QLineEdit(objectName="search")
+        self.search.setPlaceholderText("Search, or paste a YouTube / SoundCloud / Spotify link")
+        self.search.textChanged.connect(self.on_text)
+        glass = QLabel(ui.SEARCH, self.search)
+        glass.setStyleSheet(f"font-family:'{ui.ICONS}'; font-size:16px; color:{ui.DIM};")
+        glass.setGeometry(17, 12, 20, 20)
+        glass.setAttribute(Qt.WA_TransparentForMouseEvents)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self.search, 1)
+        gear = IconButton(ui.GEAR, "Settings", 16, 44)
+        gear.clicked.connect(self.open_settings)
+        row.addWidget(gear)
+        mid.addLayout(row)
+
+        self.getbar = Glass(20)
+        g = QHBoxLayout(self.getbar)
+        g.setContentsMargins(16, 10, 10, 10)
+        g.addWidget(QLabel("Download as", objectName="soft"))
+        self.getcat = QComboBox()
+        self.getcat.setEditable(True)
+        self.as_song, self.as_video = QPushButton("Song"), QPushButton("Video")
+        for b in (self.as_song, self.as_video):
+            b.setCheckable(True)
+            b.setAutoExclusive(True)
+            g.addWidget(b)
+        self.as_song.setChecked(True)
+        self.as_video.toggled.connect(self.fill_getcat)
+        g.addSpacing(6)
+        g.addWidget(QLabel("into", objectName="soft"))
+        g.addWidget(self.getcat)
+        g.addStretch()
+        go = QPushButton("Download", objectName="primary")
+        go.clicked.connect(self.start_download)
+        g.addWidget(go)
+        self.getbar.hide()
+        mid.addWidget(self.getbar)
+
+        title = QHBoxLayout()
+        title.setContentsMargins(12, 10, 12, 2)
+        self.heading = QLabel("", objectName="heading")
+        self.summary = QLabel("", objectName="dim")
+        self.halo = QGraphicsDropShadowEffect(self.heading)
+        self.halo.setOffset(0, 0)
+        self.halo.setBlurRadius(60)
+        self.halo.setColor(self.accent)
+        self.heading.setGraphicsEffect(self.halo)
+        self.ring = QGraphicsDropShadowEffect(self.search)
+        self.ring.setOffset(0, 0)
+        self.ring.setBlurRadius(0)
+        self.ring.setColor(self.accent)
+        self.search.setGraphicsEffect(self.ring)
+        title.addWidget(self.heading)
+        title.addStretch()
+        title.addWidget(self.summary, 0, Qt.AlignBottom)
+        mid.addLayout(title)
+
+        self.model = Model()
+        self.list = QListView()
+        self.list.setModel(self.model)
+        self.list.setItemDelegate(Row(self))
+        self.list.setSelectionMode(QListView.ExtendedSelection)
+        self.list.setDragEnabled(True)
+        self.list.setDragDropMode(QListView.DragOnly)
+        self.list.setMouseTracking(True)
+        self.list.setUniformItemSizes(True)
+        self.list.setVerticalScrollMode(QListView.ScrollPerPixel)
+        self.list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)  # keeps header and rows aligned
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self.menu)
+        self.list.doubleClicked.connect(self.on_double)
+        self.list.installEventFilter(self)
+        self.list.viewport().installEventFilter(self)
+        self.search.installEventFilter(self)
+        self.scroller = QPropertyAnimation(self.list.verticalScrollBar(), b"value", self)
+        self.scroller.setDuration(260)
+        self.scroller.setEasingCurve(QEasingCurve.OutCubic)
+        self.scroll_to = 0
+        self.header = Header(self)
+        self.header.sort.connect(self.on_sort)
+        mid.addWidget(self.header)
+        mid.addWidget(self.list, 1)
+
+        panel = self.details = Details()
+        panel.setFixedWidth(292)
+        panel.setMinimumHeight(420)  # otherwise a big cover stops the window from shrinking
+        d = QVBoxLayout(panel)
+        d.setContentsMargins(20, 20, 20, 18)
+        d.setSpacing(4)
+        self.video = QVideoWidget()
+        self.video.setFixedSize(252, 142)
+        self.video.hide()
+        d.addWidget(self.video)
+        self.art = QLabel()
+        self.art.setFixedSize(252, 252)
+        d.addWidget(self.art)
+        d.addSpacing(12)
+        self.d_title = QLabel("", objectName="big")
+        self.d_artist = QLabel("", objectName="artist")
+        for lab in (self.d_title, self.d_artist):
+            lab.setWordWrap(True)
+            lab.setTextFormat(Qt.PlainText)
+            lab.setMaximumWidth(252)
+            d.addWidget(lab)
+        d.addSpacing(10)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(5)
+        grid.setColumnStretch(1, 1)
+        self.facts = []
+        for n in range(9):
+            k, v = QLabel("", objectName="dim"), QLabel("")
+            v.setTextFormat(Qt.PlainText)
+            v.setWordWrap(True)
+            grid.addWidget(k, n, 0, Qt.AlignTop)
+            grid.addWidget(v, n, 1)
+            self.facts.append((k, v))
+        d.addLayout(grid)
+        d.addStretch()
+        self.b_find = QPushButton("Find song info")
+        self.b_find.clicked.connect(self.find_info)
+        self.b_open = QPushButton("Open source page")
+        self.b_open.clicked.connect(self.open_source)
+        self.b_del = QPushButton("Delete", objectName="quiet")
+        self.b_del.clicked.connect(self.recycle)
+        for button in (self.b_find, self.b_open, self.b_del):
+            button.setFocusPolicy(Qt.NoFocus)
+            button.setCursor(Qt.PointingHandCursor)
+            d.addWidget(button)
+        top.addWidget(panel)
+        self.list.selectionModel().selectionChanged.connect(lambda *_: self.show_details())
+        self.empty = QLabel("", self.list, objectName="dim")
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+        bar = Glass(24)
+        b = QHBoxLayout(bar)
+        b.setContentsMargins(14, 6, 20, 6)
+        b.setSpacing(6)
+        self.nowart = QLabel()
+        self.nowart.setFixedSize(60, 60)
+        b.addWidget(self.nowart)
+        b.addSpacing(6)
+        words = QVBoxLayout()
+        words.setSpacing(1)
+        self.now, self.nowsub = QLabel("Nothing playing", objectName="nowtitle"), QLabel("", objectName="dim")
+        words.addStretch()
+        for lab in (self.now, self.nowsub):
+            lab.setFixedWidth(196)
+            lab.setTextFormat(Qt.PlainText)
+            words.addWidget(lab)
+        words.addStretch()
+        b.addLayout(words)
+        prev, nxt = IconButton(ui.PREV, "Previous"), IconButton(ui.NEXT, "Next")
+        self.playbtn = IconButton(ui.PLAY, "Play / pause", 18, 76)
+        self.playbtn.disc = QColor(ui.TEXT)
+        prev.clicked.connect(lambda: self.step(-1))
+        nxt.clicked.connect(lambda: self.step(1))
+        self.playbtn.clicked.connect(self.toggle)
+        for w in (prev, self.playbtn, nxt):
+            b.addWidget(w)
+        b.addSpacing(10)
+        self.t_now, self.t_end = QLabel("0:00", objectName="dim"), QLabel("0:00", objectName="dim")
+        self.t_now.setFixedWidth(38)
+        self.t_now.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.t_end.setFixedWidth(38)
+        self.wave = Wave()
+        self.wave.seek.connect(self.seek_to)
+        b.addWidget(self.t_now)
+        b.addSpacing(4)
+        b.addWidget(self.wave, 1)
+        b.addSpacing(4)
+        b.addWidget(self.t_end)
+        b.addSpacing(10)
+        self.loopbtn = IconButton(ui.REPEAT_ALL, "Loop", 15, 34)
+        self.loopbtn.clicked.connect(self.cycle_repeat)
+        b.addWidget(self.loopbtn)
+        self.fxbtn = IconButton(ui.SOUND, "Sound effects", 15, 34)
+        self.fxbtn.clicked.connect(self.open_fx)
+        b.addWidget(self.fxbtn)
+        b.addSpacing(4)
+        self.mute = IconButton(ui.VOLUME, "Mute", 15, 32)
+        self.mute.clicked.connect(self.toggle_mute)
+        b.addWidget(self.mute)
+        vol = ui.JumpSlider(Qt.Horizontal)
+        vol.setFixedWidth(92)
+        vol.setRange(0, 100)
+        vol.setValue(self.lib.settings["volume"])
+        vol.setToolTip("Preview volume")
+        vol.setFocusPolicy(Qt.NoFocus)
+        vol.valueChanged.connect(self.set_volume)
+        b.addWidget(vol)
+        outer.addWidget(bar)
+        self.bar = bar
+        self.show_switches()
+        # messages float above the player bar only while there is something to say
+        self.status = QLabel("", self, objectName="toast")
+        self.status.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.status.hide()
+        self.status_timer = QTimer(self, singleShot=True)
+        self.status_timer.timeout.connect(self.hide_status)
+        dark_titlebar(self)
+
+    def say(self, text, ms=6000):
+        self.status.setText(text)
+        self.place_status()
+        self.status.show()
+        self.status.raise_()
+        self.status_timer.start(ms) if ms else self.status_timer.stop()
+
+    def hide_status(self):
+        self.status_timer.stop()
+        self.status.hide()
+
+    def place_status(self):
+        s = self.status
+        s.setMaximumWidth(self.width() - 80)
+        s.adjustSize()
+        s.move((self.width() - s.width()) // 2, self.bar.geometry().top() - s.height() - 10)
+
+    # ---- library ---------------------------------------------------------
+    def rescan(self):
+        if self.scanner and self.scanner.isRunning():
+            self.rescan_again = True
+            return
+        self.scanner = ScanThread(self.lib)
+        self.scanner.done.connect(self.on_scan)
+        self.scanner.finished.connect(self.scan_finished)
+        self.scanner.start()
+
+    def scan_finished(self):
+        if self.rescan_again:
+            self.rescan_again = False
+            self.rescan_timer.start()
+
+    def on_scan(self, items):
+        self.items = items
+        want = {str(L.ROOT)} | {str(L.ROOT / k) for k in L.KINDS}
+        want |= {str(L.ROOT / k / c) for k in L.KINDS for c in self.lib.categories(k)}
+        want |= {f for f in self.lib.settings["linked_folders"] if os.path.isdir(f)}
+        have = set(self.watcher.directories())
+        if have - want:
+            self.watcher.removePaths(list(have - want))
+        if want - have:
+            self.watcher.addPaths(list(want - have))
+        self.fill_rail()
+        self.refilter()
+        self.load_meta()
+        self.show_heard()
+
+    # ---- song info -------------------------------------------------------
+    def load_meta(self):
+        if self.meta_thread and self.meta_thread.isRunning():
+            return
+        todo = [(i.path, i.fid) for i in self.items if is_audio(i.path) and not i.linked
+                and not self.meta.get(i.fid).get("done") and i.fid not in self.tried]
+        if todo:
+            self.tried |= {fid for _, fid in todo}
+            self.meta_thread = M.MetaThread(self.meta, todo)
+            self.meta_thread.updated.connect(self.on_meta)
+            self.meta_thread.finished.connect(lambda: QTimer.singleShot(0, self.load_meta))
+            self.meta_thread.start()
+
+    def on_meta(self, fid):
+        self.list.viewport().update()
+        if any(i.fid == fid for i in self.selected()):
+            self.show_details()
+        for i in self.items:
+            if i.fid == fid and i.path == self.current:
+                self.show_now(i)
+
+    def title(self, item):
+        return self.meta.get(item.fid).get("title") or item.title
+
+    def artist(self, item):
+        return self.meta.get(item.fid).get("artist") or ""
+
+    def cover(self, item, size, radius=10):
+        name = self.meta.get(item.fid).get("art")
+        if not name:
+            return None
+        if (name, size) not in self.covers:
+            pm = QPixmap(str(M.ART / name))
+            self.covers[name, size] = None if pm.isNull() else rounded(pm, size, size, radius)
+        return self.covers[name, size]
+
+    def row_cover(self, item, w, h):
+        if is_audio(item.path):
+            return self.cover(item, h, 9 if h < 50 else 12) if w == h else (self.cover(item, w, 9) or self.cover(item, h, 9))
+        if item.kind not in ("Videos", "Images") and not is_video(item.path):
+            return None
+        pm = self.thumb(item)
+        if not pm:
+            return None
+        key = (item.path, w)
+        if key not in self.covers:
+            self.covers[key] = rounded(pm, w, h, 9)
+        return self.covers[key]
+
+    def look(self, item):
+        """(blurred cover, accent colour, tile tint) for an item."""
+        name = self.meta.get(item.fid).get("art")
+        key = name or item.path
+        if key not in self.looks:
+            pm = QPixmap(str(M.ART / name)) if name else (self.thumbs.get(item.path) or QPixmap())
+            if pm.isNull():
+                tint = ui.tile_color(self.title(item)) if is_audio(item.path) else QColor(ui.PANEL)
+                return None, QColor(ui.ACCENT), tint  # not cached: art may still arrive
+            self.looks[key] = (ui.wash_from(pm), ui.accent_from(pm), QColor(ui.PANEL))
+        return self.looks[key]
+
+    def shine(self, item):
+        """Fade the window's light over to this item's colours."""
+        wash, color, tint = self.look(item)
+        if not wash and is_audio(item.path):
+            h, s, l, _ = tint.getHslF()
+            color = QColor.fromHslF(max(0, h), max(0.65, s), 0.68)
+        if self.lamp[0] is wash and self.lamp_to == color and self.back:
+            return
+        self.lamp, self.lamp_from, self.lamp_to = (wash, color), QColor(self.accent), color
+        self.back_old = self.back
+        self.back = ui.ambient(self.size(), wash, color)
+        self.fader.stop()
+        self.fader.start()
+
+    def on_fade(self, t):
+        self.fade = float(t)
+        self.accent = ui.mix(self.lamp_from, self.lamp_to, self.fade)
+        self.wave.color = self.playbtn.disc = self.accent
+        self.show_switches()
+        self.halo.setColor(ui.alpha(self.accent, 255))
+        self.ring.setColor(ui.alpha(self.accent, 190))
+        if self.fade >= 1:
+            self.back_old = None
+            self.show_heard()
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if not self.back or self.back.size() != self.size():
+            self.back = ui.ambient(self.size(), *self.lamp)
+            self.back_old = None
+        if self.back_old and self.fade < 1:
+            p.drawPixmap(0, 0, self.back_old)
+            p.setOpacity(self.fade)
+        p.drawPixmap(0, 0, self.back)
+
+    def glide(self, delta):
+        """Wheel scrolling that eases instead of jumping."""
+        bar = self.list.verticalScrollBar()
+        running = self.scroller.state() == QPropertyAnimation.Running
+        target = (self.scroll_to if running else bar.value()) - delta
+        self.scroll_to = max(bar.minimum(), min(bar.maximum(), target))
+        self.scroller.stop()
+        self.scroller.setStartValue(bar.value())
+        self.scroller.setEndValue(self.scroll_to)
+        self.scroller.start()
+
+    def mode(self):
+        how, what = self.view_key
+        if how == "link" or (how in ("kind", "cat") and (what if how == "kind" else what[0]) in ("Videos", "Images", "Files")):
+            return "video"
+        return "category" if how == "cat" else "song"
+
+    def playing(self):
+        return self.player.state() == QMediaPlayer.PlayingState
+
+    def wake(self):
+        if not self.anim.isActive():
+            self.last_tick = time.perf_counter()
+            self.anim.start()
+
+    def position(self):
+        """Smooth position in ms: the player only reports now and then, so run our own clock in between."""
+        if self.playing():
+            return self.at_ms + (time.perf_counter() - self.at_time) * 1000
+        return self.at_ms
+
+    def animate(self):
+        now = time.perf_counter()
+        dt = min(0.1, now - self.last_tick)
+        self.last_tick = now
+        self.frame += 1
+        on = self.playing()
+        ms, dur = self.position(), self.player.duration()
+        self.energy += ((1.0 if on else 0.0) - self.energy) * (1 - math.exp(-dt * 7))
+        goal = [0.0] * 5
+        if on and self.bands:
+            # blend neighbouring analysis frames so 30 per second looks continuous
+            f = max(0.0, ms * self.media_tempo / 1000 * 30)  # analysis is of the original song
+            last = len(self.bands) // 5 - 1
+            a, b, t = min(int(f), last), min(int(f) + 1, last), f % 1
+            goal = [(self.bands[a * 5 + i] * (1 - t) + self.bands[b * 5 + i] * t) / 255 for i in range(5)]
+        for i, g in enumerate(goal):
+            self.bars[i] += (g - self.bars[i]) * (1 - math.exp(-dt * (34 if g > self.bars[i] else 9)))  # snap up, fall soft
+        if not self.isVisible() or self.isMinimized():
+            self.anim.stop()
+            return
+        bass = self.bars[0]
+        self.wave.duration = dur
+        moving = self.wave.tick(dt, min(1.0, ms / dur) if dur > 0 else self.wave.target, bass, self.energy)
+        self.playbtn.pulse = bass
+        self.playbtn.update()
+        if self.frame % 2 == 0:
+            index = self.current_index()
+            if index is not None:
+                self.list.update(index)
+            rows = self.selected()
+            beat = bass if rows and rows[0].path == self.current else 0.0
+            if abs(beat - self.details.beat) > 0.02:
+                self.details.beat = beat
+                self.details.update()
+        if not on and not moving and self.energy < 0.01 and max(self.bars) < 0.01:
+            self.bars, self.energy = [0.0] * 5, 0.0
+            self.anim.stop()
+
+    def current_index(self):
+        rows, n = self.model.rows, getattr(self, "row_hint", 0)
+        if not (n < len(rows) and rows[n].path == self.current):
+            n = next((k for k, i in enumerate(rows) if i.path == self.current), None)
+            if n is None:
+                return None
+            self.row_hint = n
+        return self.model.index(n)
+
+    def on_sort(self, key):
+        now, down = self.sort_by
+        first = key in ("added", "size", "length")  # biggest / newest first for these
+        self.sort_by = (key, first) if key != now else (key, not first) if down == first else ("", False)
+        self.lib.settings["sort"] = list(self.sort_by)
+        self.refilter()
+
+    def sort_rows(self, rows):
+        key, down = self.sort_by
+        if not key:
+            return rows
+        def value(i):
+            m = self.meta.get(i.fid)
+            return {"title": self.title(i).lower(), "artist": (m.get("artist") or "").lower(),
+                    "album": (m.get("album") or "").lower(), "category": i.category.lower(),
+                    "added": i.mtime, "size": i.size, "length": m.get("duration") or 0}[key]
+        full = sorted((i for i in rows if value(i)), key=value, reverse=down)
+        return full + [i for i in rows if not value(i)]  # blanks always last
+
+    def on_double(self, index):
+        # a click on the cover has already played it
+        if not self.over_cover:
+            self.play(index.data(Qt.UserRole))
+
+    def step(self, by):
+        rows = [i for i in self.model.rows if is_audio(i.path) or is_video(i.path)]
+        if not rows:
+            return
+        at = next((n for n, i in enumerate(rows) if i.path == self.current), None)
+        item = rows[0] if at is None else rows[(at + by) % len(rows)]
+        self.list.setCurrentIndex(self.model.index(self.model.rows.index(item)))
+        if item.path != self.current:
+            self.play(item)
+
+    def show_now(self, item):
+        self.now.setText(self.now.fontMetrics().elidedText(self.title(item), Qt.ElideRight, 194))
+        self.now.setToolTip(self.title(item))
+        sub = self.artist(item) or item.category
+        if is_audio(item.path) and not FX.is_plain(self.fx):
+            sub += "  ·  " + FX.name_of(self.fx)
+        self.nowsub.setText(self.nowsub.fontMetrics().elidedText(sub, Qt.ElideRight, 194))
+        pm = self.row_cover(item, 60, 60)
+        self.nowart.setPixmap(pm or ui.tile_pixmap(self.title(item), 60, 60, 12, 20))
+        self.shine(item)
+
+    def art_side(self):
+        """Cover shrinks on short windows so the details below it always fit."""
+        return next((n for n in (252, 200, 150) if self.details.height() - 390 >= n), 110)
+
+    def show_details(self):
+        rows = self.selected()
+        playing_video = bool(self.current and is_video(self.current))
+        self.video.setVisible(playing_video)
+        self.art.setVisible(bool(rows) and not playing_video)
+        item = rows[0] if rows else None
+        audio = bool(item and is_audio(item.path))
+        m = self.meta.get(item.fid) if item else {}
+        self.b_open.setVisible(bool(m.get("info_url") or m.get("url")))
+        self.b_find.setVisible(audio and len(rows) == 1)
+        self.b_del.setVisible(bool(rows))
+        facts = []
+        if not item:
+            self.d_title.setText("")
+            self.d_artist.hide()
+            self.details.light(None, QColor(ui.PANEL), self.accent, None)
+        else:
+            wash, color, tint = self.look(item)
+            if not wash and audio:
+                color = tint.lighter(170)
+            self.details.light(wash, tint, color, self.art)
+            if not self.playing():  # while something plays, the light stays with it
+                self.shine(item)
+            if audio:
+                side = self.art_side()
+                self.art.setFixedSize(side, side)
+                pm = self.cover(item, side, 18) or ui.tile_pixmap(self.title(item), side, side, 18, side * 3 // 10)
+            else:
+                self.art.setFixedSize(252, 142)
+                small = self.thumb(item) if item.kind != "Files" else None
+                pm = rounded(small, 252, 142, 16) if small else QPixmap()
+            self.art.setPixmap(pm)
+            one = len(rows) == 1
+            self.d_title.setText(self.title(item) if one else f"{len(rows)} selected")
+            self.d_artist.setText(self.artist(item) if one else "")
+            self.d_artist.setVisible(bool(self.d_artist.text()))
+            self.b_del.setText("Delete" if one else f"Delete {len(rows)} files")
+            if one:
+                length, pixels = self.probed.get(item.path, ("", ""))
+                if m.get("duration"):
+                    length = clock(m["duration"] * 1000)
+                facts = [("Album", m.get("album")), ("Genre", m.get("genre")),
+                         ("In", f"{item.kind} / {item.category}" if not item.linked
+                          else Path(item.path).parent.name + " (linked)"),
+                         ("Length", length), ("Video", pixels),
+                         ("Quality", f"{m['bitrate']} kbps" if m.get("bitrate") else ""),
+                         ("Size", size_text(item.size)), ("Added", age_text(item.mtime)),
+                         ("From", M.source_of(m.get("url")))]
+                if item.kind in ("Videos", "Images") and item.path not in self.probed:
+                    self.probed[item.path] = ("", "")
+                    t = M.ProbeThread(item.path)
+                    t.found.connect(self.on_probe)
+                    t.finished.connect(lambda t=t: self.probes.remove(t))
+                    self.probes.append(t)
+                    t.start()
+            else:
+                facts = [("Size", size_text(sum(i.size for i in rows)))]
+        facts = [(k, v) for k, v in facts if v]
+        for n, (k, v) in enumerate(self.facts):
+            k.setVisible(n < len(facts))
+            v.setVisible(n < len(facts))
+            if n < len(facts):
+                k.setText(facts[n][0])
+                v.setText(facts[n][1])
+
+    def on_probe(self, path, length, pixels):
+        self.probed[path] = (length, pixels)
+        rows = self.selected()
+        if rows and rows[0].path == path:
+            self.show_details()
+
+    def open_source(self, *_):
+        for i in self.selected()[:1]:
+            m = self.meta.get(i.fid)
+            url = m.get("url") or m.get("info_url") or ""
+            if url.startswith("http"):
+                QDesktopServices.openUrl(QUrl(url))
+
+    def find_info(self, *_):
+        rows = [i for i in self.selected() if is_audio(i.path)]
+        if not rows:
+            return
+        dialog = InfoDialog(self, rows[0])
+        if dialog.exec_() == QDialog.Accepted and dialog.choice:
+            try:
+                self.meta.apply_choice(rows[0].fid, dialog.choice)
+            except Exception as e:
+                self.say(f"Couldn't save that: {e}")
+            self.refilter()
+            if rows[0].path == self.current:
+                self.show_now(rows[0])
+
+    def fill_rail(self):
+        scroll = self.rail.verticalScrollBar().value()
+        self.rail.blockSignals(True)
+        self.rail.clear()
+
+        def add(text, key, count=None, icon="", level=0):
+            it = QListWidgetItem(text)
+            it.setData(RailRow.KEY, key)
+            it.setData(RailRow.COUNT, count)
+            it.setData(RailRow.ICON, icon)
+            it.setData(RailRow.LEVEL, level)
+            if key is None:
+                it.setFlags(Qt.NoItemFlags)
+            else:
+                it.setToolTip(text)
+            self.rail.addItem(it)
+            if key is not None and key == self.view_key:
+                self.rail.setCurrentItem(it)
+
+        add("Everything", ("all", None), len(self.items), ui.KIND_ICON["all"])
+        add("Recent", ("recent", None), None, ui.KIND_ICON["recent"])
+        add("Favourites", ("fav", None), sum(self.lib.is_fav(i.path) for i in self.items), ui.KIND_ICON["fav"])
+        for kind in L.KINDS:
+            mine = [i for i in self.items if i.kind == kind]
+            add("", None)
+            add(ui.KIND_NAME.get(kind, kind), ("kind", kind), len(mine), ui.KIND_ICON[kind])
+            counts = {c: 0 for c in self.lib.categories(kind)}
+            for i in mine:
+                if not i.linked:
+                    counts[i.category] = counts.get(i.category, 0) + 1
+            for c in sorted(counts, key=lambda c: (c == L.UNSORTED, c.lower())):
+                add(c, ("cat", (kind, c)), counts[c], "", 1)
+        for folder in self.lib.settings["linked_folders"]:
+            n = sum(i.linked and i.path.startswith(folder + os.sep) for i in self.items)
+            add("", None)
+            add(f"{Path(folder).name} folder", ("link", folder), n, ui.KIND_ICON["link"])
+        if not self.rail.currentItem():
+            self.view_key = ("kind", "Songs")
+            self.rail.setCurrentRow(next(n for n in range(self.rail.count())
+                                                if self.rail.item(n).data(RailRow.KEY) == self.view_key))
+        self.rail.verticalScrollBar().setValue(scroll)
+        self.rail.blockSignals(False)
+
+    def view_name(self):
+        how, what = self.view_key
+        return {"all": "Everything", "recent": "Recent", "fav": "Favourites"}.get(how) or (
+            ui.KIND_NAME.get(what, what) if how == "kind" else what[1] if how == "cat" else f"{Path(what).name} folder")
+
+    def on_rail(self, item, _=None):
+        if item and item.data(Qt.UserRole):
+            self.view_key = tuple(item.data(Qt.UserRole))
+            self.refilter()
+
+    def in_view(self, i):
+        how, what = self.view_key
+        if how == "fav":
+            return self.lib.is_fav(i.path)
+        if how == "kind":
+            return i.kind == what
+        if how == "cat":
+            return (i.kind, i.category) == tuple(what) and not i.linked
+        if how == "link":
+            return i.linked and i.path.startswith(what + os.sep)
+        return True
+
+    def refilter(self):
+        keep = {i.path for i in self.selected()}
+        scroll = self.list.verticalScrollBar().value()
+        words = [] if self.is_url() else self.search.text().lower().split()
+        rows = []
+        for i in self.items:
+            if not self.in_view(i):
+                continue
+            m = self.meta.get(i.fid)
+            hay = (f"{i.title} {i.name} {i.kind} {i.category} {m.get('artist', '')} {m.get('title', '')} "
+                   f"{m.get('album', '')} {m.get('genre', '')}").lower()
+            if all(w in hay for w in words):
+                rows.append(i)
+        if words:  # name matches first, then newest
+            rows.sort(key=lambda i: not all(w in f"{i.title} {self.artist(i)}".lower() for w in words))
+        if self.view_key[0] == "recent":
+            rows = rows[:60]
+        rows = self.sort_rows(rows)
+        self.model.set_rows(rows)
+        self.heading.setText(self.view_name())
+        sec = sum(self.meta.get(i.fid).get("duration") or 0 for i in rows if is_audio(i.path))
+        total = f"{sec // 3600} h {sec % 3600 // 60} min" if sec >= 3600 else f"{sec // 60} min"
+        self.summary.setText(f"{len(rows)} item{'' if len(rows) == 1 else 's'}" + (f", {total}" if sec >= 60 else ""))
+        self.header.update()
+        sel = self.list.selectionModel()
+        kept = [n for n, i in enumerate(rows) if i.path in keep]
+        if kept and not words:
+            for n in kept:
+                sel.select(self.model.index(n), sel.Select)
+            sel.setCurrentIndex(self.model.index(kept[0]), sel.NoUpdate)
+            self.list.verticalScrollBar().setValue(scroll)
+        elif rows:  # while searching, Enter should always hit the best match
+            self.list.setCurrentIndex(self.model.index(0))
+        self.empty.setText("" if rows else ("Nothing matches that search." if words else
+                                            "Nothing here yet.\nDrop files onto this window to add them."))
+        self.empty.resize(self.list.size())
+        self.show_details()
+
+    def thumb(self, item):
+        if item.path in self.thumbs:
+            return self.thumbs[item.path]
+        if item.path not in self.pending:
+            self.pending.add(item.path)
+            self.pool.start(ThumbJob(item.path, self.sig))
+        return None
+
+    def on_thumb(self, path, file):
+        self.pending.discard(path)
+        pm = QPixmap(file) if file else QPixmap()
+        self.thumbs[path] = pm if not pm.isNull() else None
+        self.list.viewport().update()
+        if any(i.path == path for i in self.selected()[:1]):
+            self.show_details()
+
+    # ---- preview ---------------------------------------------------------
+    def make_player(self):
+        self.player = QMediaPlayer(self)
+        self.player.setNotifyInterval(60)
+        self.player.setVolume(self.lib.settings["volume"])
+        self.player.setMuted(self.muted)
+        self.player.setVideoOutput(self.video)
+        self.player.positionChanged.connect(self.on_position)
+        self.player.stateChanged.connect(self.on_state)
+        self.player.mediaStatusChanged.connect(self.on_media_status)
+        self.player.error.connect(self.on_player_error)
+
+    def play(self, item):
+        if not item:
+            return
+        if item.path == self.current:
+            return self.toggle()
+        if os.path.splitext(item.path)[1].lower() not in L.AUDIO | L.VIDEO:
+            os.startfile(item.path)
+            return
+        self.current = item.path
+        self.show_details()
+        self.wave.clear()
+        self.bands, self.at_ms, self.at_time = b"", 0.0, time.perf_counter()
+        self.show_now(item)
+        self.pool.start(WaveJob(item.path, self.sig), 1)
+        self.load_media(item.path, 0, True)
+        self.list.viewport().update()
+
+    def unload(self, paths):
+        """Windows can't move or rename a file the player has open."""
+        if self.current in paths:
+            # Clearing the media is not enough: Media Foundation only lets go when the player is destroyed.
+            old, self.current = self.player, None
+            old.blockSignals(True)
+            old.stop()
+            old.setMedia(QMediaContent())
+            sip.delete(old)
+            self.make_player()
+            self.on_state(QMediaPlayer.StoppedState)
+            self.video.hide()
+            self.now.setText("Nothing playing")
+            self.nowsub.setText("")
+            self.nowart.clear()
+            self.wave.clear()
+            self.bands, self.at_ms = b"", 0.0
+            self.media_tempo, self.wanted, self.seek_after = 1.0, None, None
+            self.fx_token += 1
+
+    # ---- sound effects and looping -----------------------------------------
+    def load_media(self, path, at, autoplay, live=False):
+        """Play a song from `at` ms (original timing), through the current effect if there is one.
+        live: the song is already playing, so pick the position up when the effect is ready."""
+        self.fx_token += 1
+        if is_audio(path) and not FX.is_plain(self.fx):
+            if not FX.cached(path, self.fx).exists():
+                self.say(f"Applying {FX.name_of(self.fx)}…", 0)
+            if not live:
+                self.player.setMedia(QMediaContent())  # the last song stops now, not when the effect is ready
+                self.media_tempo, self.at_ms, self.at_time = 1.0, 0.0, time.perf_counter()
+            self.wanted = (at, autoplay, live)
+            self.pool.start(FX.FxJob(self.fx_token, path, self.fx, self.sig), 2)
+        else:
+            self.set_media(path, 1.0, at, autoplay)
+
+    def on_fx(self, token, path, out, problem):
+        if token != self.fx_token or path != self.current or not self.wanted:
+            return
+        at, autoplay, live = self.wanted
+        self.wanted = None
+        if live:  # it kept playing while the effect was made
+            at, autoplay = self.position() * self.media_tempo, self.playing() or autoplay
+        if out:
+            self.hide_status()
+            self.set_media(out, FX.tempo(self.fx), at, autoplay)
+        else:
+            self.say("Couldn't apply the effect, playing it as is. " + problem)
+            self.set_media(path, 1.0, at, autoplay)
+
+    def set_media(self, file, tempo, at, autoplay):
+        self.media_tempo = tempo
+        start = int(max(0, at) / tempo)
+        self.player.setMedia(QMediaContent(QUrl.fromLocalFile(file)))
+        self.at_ms, self.at_time = float(start), time.perf_counter()
+        if start > 500:
+            self.seek_after = (start, autoplay)  # Media Foundation ignores seeks until the file is open
+            QTimer.singleShot(1500, self.do_seek)
+        else:
+            self.seek_after = None
+            if autoplay:
+                self.player.play()
+        self.wake()
+
+    def do_seek(self):
+        if self.seek_after:
+            start, autoplay = self.seek_after
+            self.seek_after = None
+            self.player.setPosition(start)
+            self.at_ms, self.at_time = float(start), time.perf_counter()
+            if autoplay:
+                self.player.play()
+
+    def on_media_status(self, status):
+        if status in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia):
+            self.do_seek()
+        elif status == QMediaPlayer.EndOfMedia and self.current:
+            QTimer.singleShot(0, self.ended)
+
+    def ended(self):
+        if self.repeat == "one":
+            self.player.setPosition(0)
+            self.player.play()
+        elif self.repeat == "all":
+            rows = [i for i in self.model.rows if is_audio(i.path) or is_video(i.path)]
+            if len(rows) == 1 and rows[0].path == self.current:
+                self.player.setPosition(0)
+                self.player.play()
+            else:
+                self.step(1)
+
+    def cycle_repeat(self, *_):
+        self.repeat = {"off": "all", "all": "one", "one": "off"}[self.repeat]
+        self.lib.settings["repeat"] = self.repeat
+        self.show_switches()
+        self.say({"off": "Loop off: stops after this song", "all": "Looping the list: plays on through this view",
+                  "one": "Looping this song"}[self.repeat], 2500)
+
+    def show_switches(self):
+        self.loopbtn.glyph = ui.REPEAT_ONE if self.repeat == "one" else ui.REPEAT_ALL
+        self.loopbtn.lit = self.accent if self.repeat != "off" else None
+        tip = {"off": "Loop: off", "all": "Loop: the list", "one": "Loop: this song"}[self.repeat]
+        self.loopbtn.setToolTip(tip + "  (click to change)")
+        plain = FX.is_plain(self.fx)
+        self.fxbtn.lit = None if plain else self.accent
+        self.fxbtn.setToolTip("Sound effects" if plain else f"Sound: {FX.name_of(self.fx)}")
+        self.loopbtn.update()
+        self.fxbtn.update()
+        if self.fx_panel:
+            self.fx_panel.color = self.accent
+            self.fx_panel.update()
+
+    def open_fx(self, *_):
+        if not self.fx_panel:
+            self.fx_panel = FxPanel(FX.PRESETS, self)
+            self.fx_panel.changed.connect(self.on_fx_changed)
+            self.fx_panel.save.connect(self.save_fx_copy)
+        panel = self.fx_panel
+        panel.set_fx(self.fx, FX.name_of(self.fx))
+        panel.color = self.accent
+        panel.adjustSize()
+        at = self.fxbtn.mapToGlobal(QPoint(self.fxbtn.width() // 2, 0))
+        screen = QApplication.screenAt(at) or QApplication.primaryScreen()
+        room = screen.availableGeometry()
+        x = min(room.right() - panel.width() - 8, max(room.left() + 8, at.x() - panel.width() // 2))
+        panel.move(x, max(room.top() + 8, at.y() - panel.height() - 12))
+        panel.show()
+
+    def on_fx_changed(self, fx):
+        self.fx = FX.full(fx)
+        self.lib.settings["fx"] = self.fx
+        self.show_switches()
+        item = next((i for i in self.items if i.path == self.current), None)
+        if item:
+            self.show_now(item)
+        self.fx_timer.start()
+
+    def reload_fx(self):
+        self.lib.save_settings()
+        if self.current and is_audio(self.current):
+            self.load_media(self.current, self.position() * self.media_tempo, self.playing(), live=True)
+            if FX.is_plain(self.fx):
+                self.hide_status()
+
+    def save_fx_copy(self):
+        if FX.is_plain(self.fx):
+            return self.say("Pick an effect first, then save a copy with it.")
+        item = next((i for i in self.items if i.path == self.current and is_audio(i.path)), None) or \
+            next((i for i in self.selected() if is_audio(i.path)), None)
+        if not item:
+            return self.say("Play or select a song first.")
+        name = FX.name_of(self.fx)
+        label = name if name != "Custom" else "Edit"
+        folder = Path(item.path).parent if not item.linked else L.ROOT / "Songs" / L.UNSORTED
+        target = L.Library.free_path(folder, f"{Path(item.path).stem} ({label}).mp3")
+        if self.fx_panel:
+            self.fx_panel.hide()
+        self.say(f"Saving {target.name}…", 0)
+        self.pool.start(FX.ExportJob(item.path, self.fx, target, f"{self.title(item)} ({label})", self.sig), 2)
+
+    def on_exported(self, path, problem):
+        if path:
+            self.say(f"Saved {os.path.basename(path)}  ·  it's in the same folder as the original", 8000)
+            self.rescan()
+        else:
+            self.say("Couldn't save the copy. " + problem)
+
+    def toggle(self, *_):
+        if self.current is None:
+            rows = self.selected()
+            if rows:
+                self.play(rows[0])
+        elif self.player.state() == QMediaPlayer.PlayingState:
+            self.player.pause()
+        elif self.wanted:  # effect still being made: just flip whether it starts playing
+            at, autoplay, live = self.wanted
+            self.wanted = (at, not autoplay, live)
+        elif self.seek_after:
+            self.seek_after = (self.seek_after[0], not self.seek_after[1])
+        else:
+            self.player.play()
+
+    def on_state(self, state):
+        on = state == QMediaPlayer.PlayingState
+        self.playbtn.glyph = ui.PAUSE if on else ui.PLAY
+        self.playbtn.update()
+        self.at_ms, self.at_time = float(self.player.position()), time.perf_counter()
+        self.wake()  # it stops itself once everything has settled
+        self.list.viewport().update()
+
+    def on_player_error(self, *_):
+        if self.current:
+            self.say("Can't preview this file here, but you can still drag it out.")
+
+    def on_position(self, ms):
+        now = time.perf_counter()
+        error = ms - self.position()
+        # small drift is corrected gently, a seek or stall is taken as is
+        self.at_ms = self.position() + error * 0.15 if self.playing() and abs(error) < 180 else float(ms)
+        self.at_time = now
+        self.t_now.setText(clock(ms))
+        self.t_end.setText(clock(self.player.duration()))
+        self.wake()
+
+    def on_wave(self, path, peaks, bands):
+        if path == self.current:
+            self.bands = bands
+            self.wave.load(peaks)
+            self.wake()
+
+    def seek_to(self, f):
+        ms = int(f * self.player.duration())
+        self.player.setPosition(ms)
+        self.at_ms, self.at_time = float(ms), time.perf_counter()
+        self.wake()
+
+    def toggle_mute(self, *_):
+        self.muted = not self.muted
+        self.player.setMuted(self.muted)
+        self.mute.glyph = ui.MUTED if self.muted else ui.VOLUME
+        self.mute.update()
+
+    def set_volume(self, v):
+        if self.muted:
+            self.toggle_mute()
+        self.player.setVolume(v)
+        self.lib.settings["volume"] = v
+
+    # ---- listening now ---------------------------------------------------
+    def on_heard(self, tracks):
+        self.heard = tracks
+        self.show_heard()
+
+    def show_heard(self):
+        shown = self.heard[:2]
+        self.listen_title.setVisible(bool(shown))
+        self.listen_title.setText("Listening now" if any(t.playing for t in shown) else "Last played")
+        for row, t in zip(self.listen_rows, shown + [None, None]):
+            row.setVisible(t is not None)
+            if t:
+                state, text = self.grabs.get(t.key, ("idle", ""))
+                if state == "have" and not os.path.exists(text):
+                    self.grabs.pop(t.key)  # deleted or moved since: look again
+                    state = "idle"
+                if state == "idle" and self.owned(t):
+                    state = "have"
+                row.set(t, state, text, self.accent)
+
+    def owned(self, t):
+        """The library item for a track, if we already have it."""
+        title, artist = M.norm(t.title), M.norm(t.artist)
+        if not title:
+            return None
+        for i in self.items:
+            if i.linked or not is_audio(i.path):
+                continue
+            mine, by = M.norm(self.title(i)), M.norm(self.artist(i))
+            if t.browser and title in (M.norm(i.title), M.norm(i.name), f"{by} {mine}".strip()):
+                return i
+            if mine == title and artist and by and (by in artist or artist in by):
+                return i
+        return None
+
+    def show_grabbed(self, t):
+        item = self.owned(t) or next((i for i in self.items if i.path == self.grabs.get(t.key, ("", ""))[1]), None)
+        if item:
+            self.search.clear()
+            self.view_key = ("all", None)
+            self.fill_rail()
+            self.refilter()
+            if item in self.model.rows:
+                index = self.model.index(self.model.rows.index(item))
+                self.list.setCurrentIndex(index)
+                self.list.scrollTo(index, QListView.PositionAtCenter)
+
+    def grab(self, t, quiet=False):
+        if self.grabs.get(t.key, ("",))[0] == "busy":
+            return
+        if t.duration > listening.LONG:
+            if quiet:
+                return self.notify("Not downloaded", f"{t.title} is {clock(int(t.duration * 1000))} long, so it's probably "
+                                                     "not a song. Use the button in Stash if you want it.")
+            if QMessageBox.question(self, "Stash", f"“{t.title}” is {clock(int(t.duration * 1000))} long, so it may not be a "
+                                                   "song. Download it anyway?") != QMessageBox.Yes:
+                return
+        self.grabs[t.key] = ("busy", "Finding the song")
+        self.show_heard()
+        job = listening.Grab(t, self.lib)
+
+        def progress(text):
+            self.grabs[t.key] = ("busy", text)
+            self.show_heard()
+
+        def done(path, extra):
+            self.grabs[t.key] = ("have", path)
+            self.on_downloaded(path, extra)
+            self.show_heard()
+            if quiet:
+                self.notify("Saved to Stash", f"{Path(path).stem}" + chr(10) + f"in {Path(path).parent.name}")
+
+        def failed(text):
+            self.grabs[t.key] = ("failed", text)
+            self.show_heard()
+            self.say(f"{t.label}: {text}", 12000)
+            if quiet:
+                self.notify("Not downloaded", f"{t.label}" + chr(10) + text)
+        job.progress.connect(progress)
+        job.finished_ok.connect(done)
+        job.failed.connect(failed)
+        job.finished.connect(lambda: self.jobs.remove(job))
+        self.jobs.append(job)
+        job.start()
+        if quiet:
+            self.notify("Finding this song", t.label)
+
+    def grab_current(self):
+        """Global hotkey: save whatever is playing without opening the window."""
+        self.listener.wanted = True
+
+    def on_snapshot(self, tracks):
+        t = next((t for t in tracks if t.playing), None)
+        if not t:
+            return self.notify("Nothing is playing", "Start a song in Spotify or your browser first.")
+        if self.owned(t):
+            return self.notify("Already in Stash", t.label)
+        self.grab(t, quiet=True)
+
+    # ---- downloads and adding --------------------------------------------
+    def is_url(self):
+        t = self.search.text().strip().lower()
+        return t.startswith(("http://", "https://", "spotify:", "www."))
+
+    def on_text(self, *_):
+        url = self.is_url()
+        if url and not self.getbar.isVisible():
+            self.fill_getcat()
+        self.getbar.setVisible(url)
+        self.refilter()
+
+    def fill_getcat(self, *_):
+        kind = "Videos" if self.as_video.isChecked() else "Songs"
+        self.getcat.clear()
+        self.getcat.addItem("Auto" if kind == "Songs" else L.UNSORTED)
+        self.getcat.addItems([c for c in self.lib.categories(kind) if c != L.UNSORTED])
+
+    def run_job(self, job):
+        job.progress.connect(lambda t: self.say(t, 0))
+        job.finished.connect(lambda: self.jobs.remove(job))
+        self.jobs.append(job)
+        job.start()
+
+    def start_download(self, *_):
+        if not self.is_url():
+            return
+        cat = self.getcat.currentText().strip()
+        try:
+            cat = None if cat in ("", "Auto") else L.clean(cat)
+        except ValueError as e:
+            return self.say(str(e))
+        url = self.search.text().strip()
+        job = Download("https://" + url if url.startswith("www.") else url, self.as_video.isChecked(), cat, self.lib)
+        job.finished_ok.connect(self.on_downloaded)
+        job.failed.connect(lambda m: self.say("Download failed: " + m, 15000))
+        self.search.clear()
+        self.run_job(job)
+
+    def on_downloaded(self, path, extra):
+        if extra:
+            self.meta.put(M.file_id(path), extra)
+        rel = Path(path).relative_to(L.ROOT)
+        self.say(f"Saved {rel.name} to {rel.parent}", 9000)
+        self.rescan()
+
+    def add_files(self, jobs):
+        if not jobs:
+            return self.say("Nothing to add. Drop files rather than folders.")
+        job = CopyThread(self.lib, jobs)
+
+        def done(n, problem):
+            self.say(f"Added {n} file{'' if n == 1 else 's'}. Originals left where they were."
+                     + (f" Problem: {problem}" if problem else ""), 9000)
+            self.rescan()
+        job.result.connect(done)
+        self.run_job(job)
+
+    # ---- actions ---------------------------------------------------------
+    def selected(self):
+        return [i.data(Qt.UserRole) for i in self.list.selectionModel().selectedIndexes()]
+
+    def attempt(self, fn, paths):
+        self.unload(paths)
+        for left in range(25, -1, -1):
+            try:
+                fn()
+                break
+            except Exception as e:
+                # a preview or thumbnail can hold the file for a moment longer
+                if isinstance(e, PermissionError) and left:
+                    QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+                    time.sleep(0.1)
+                    continue
+                QMessageBox.warning(self, "Stash", f"That didn't work:\n{e}")
+                break
+        self.rescan()
+
+    def copy_files(self):
+        rows = self.selected()
+        if rows:
+            mime = QMimeData()
+            mime.setUrls([QUrl.fromLocalFile(i.path) for i in rows])
+            QApplication.clipboard().setMimeData(mime)
+            self.say(f"Copied {len(rows)} file{'s' if len(rows) > 1 else ''}. Paste into a folder or chat.")
+
+    def copy_path(self):
+        QApplication.clipboard().setText("\n".join(os.path.normpath(i.path) for i in self.selected()))
+        self.say("Path copied. Paste it into an Import dialog.")
+
+    def reveal(self, path):
+        subprocess.Popen(f'explorer /select,"{os.path.normpath(path)}"')
+
+    def favourite(self):
+        for i in self.selected():
+            self.lib.toggle_fav(i.path)
+        self.fill_rail()
+        self.refilter()
+
+    def rename(self):
+        rows = self.selected()
+        if len(rows) == 1:
+            name, ok = QInputDialog.getText(self, "Rename", "New name", text=rows[0].name)
+            if ok and name.strip():
+                self.attempt(lambda: self.lib.rename(rows[0].path, name), [rows[0].path])
+
+    def move_to(self, rows, kind, category=None):
+        if category is None:
+            category, ok = QInputDialog.getText(self, "New category", f"Name for the new {kind} category")
+            if not ok or not category.strip():
+                return
+        linked = [(i.path, kind, category) for i in rows if i.linked]
+        if linked:
+            self.add_files(linked)
+        own = [i.path for i in rows if not i.linked]
+        if own:
+            self.attempt(lambda: [self.lib.move(p, kind, category) for p in own if os.path.exists(p)], own)
+
+    def recycle(self, *_):
+        rows = self.selected()
+        if not rows:
+            return
+        what = f"“{self.title(rows[0])}”" if len(rows) == 1 else f"these {len(rows)} files"
+        text = f"Send {what} to the Recycle Bin?"
+        linked = [i for i in rows if i.linked]
+        if linked:
+            folder = Path(linked[0].path).parent
+            text += f"\n\n{'They are' if len(linked) > 1 else 'It is'} your original file{'s' if len(linked) > 1 else ''}" \
+                    f" in {folder}" + (" and other folders" if len({Path(i.path).parent for i in linked}) > 1 else "") + "."
+        old = [p for i in rows if i.links > 1 and os.path.exists(i.path) for p in self.lib.same_file(i.path)]
+        if old:
+            text += "\n\nWarning: an After Effects project or other file uses " \
+                    + ", ".join(sorted({os.path.basename(p) for p in old})) + ". Deleting will break that link."
+        box = QMessageBox(QMessageBox.Question, "Stash", text, QMessageBox.Yes | QMessageBox.No, self)
+        box.setDefaultButton(QMessageBox.No if old else QMessageBox.Yes)
+        if box.exec_() != QMessageBox.Yes:
+            return
+        paths = [i.path for i in rows] + old
+
+        def go():
+            bad = [os.path.basename(p) for p in paths if os.path.exists(p) and not QFile(p).moveToTrash()]
+            if bad:
+                raise PermissionError("Windows wouldn't recycle: " + ", ".join(bad[:5])
+                                      + ". Another program may have it open.")
+            self.say(f"Sent {len(rows)} file{'s' if len(rows) > 1 else ''} to the Recycle Bin.")
+        at = self.list.currentIndex().row()
+        self.attempt(go, paths)
+        gone = {p for p in paths if not os.path.exists(p)}
+        self.items = [i for i in self.items if i.path not in gone]
+        self.fill_rail()
+        self.refilter()
+        if self.model.rows:
+            self.list.setCurrentIndex(self.model.index(max(0, min(at, len(self.model.rows) - 1))))
+
+    def menu(self, pos):
+        rows = self.selected()
+        if not rows:
+            return
+        linked = any(i.linked for i in rows)
+        m = QMenu(self)
+        m.addAction("Play / pause", lambda: self.play(rows[0]))
+        m.addAction("Copy file\tCtrl+C", self.copy_files)
+        m.addAction("Copy path\tCtrl+Shift+C", self.copy_path)
+        m.addAction("Show in Explorer\tCtrl+Enter", lambda: self.reveal(rows[0].path))
+        m.addAction("Favourite / unfavourite\tCtrl+D", self.favourite)
+        m.addSeparator()
+        sub = m.addMenu("Copy into library" if linked else "Move to")
+        audio = all(os.path.splitext(i.path)[1].lower() in L.AUDIO for i in rows)
+        first = rows[0].kind
+        for kind in [first] + [k for k in (["Songs", "SFX"] if audio else L.KINDS) if k != first]:
+            ks = sub.addMenu(kind)
+            for c in self.lib.categories(kind):
+                ks.addAction(c.replace("&", "&&"), lambda k=kind, c=c: self.move_to(rows, k, c))
+            ks.addSeparator()
+            ks.addAction("New category…", lambda k=kind: self.move_to(rows, k))
+        m.addAction("Rename\tF2", self.rename).setEnabled(len(rows) == 1)
+        if is_audio(rows[0].path) and len(rows) == 1:
+            m.addAction("Find song info…", self.find_info)
+        m.addAction("Delete (Recycle Bin)\tDel", self.recycle)
+        m.exec_(self.list.viewport().mapToGlobal(pos))
+
+    def link_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Show another folder in Stash (files stay where they are)")
+        if not folder:
+            return
+        folder = os.path.normpath(folder)
+        p = Path(folder)
+        if p == L.ROOT or L.ROOT in p.parents or p in L.ROOT.parents:
+            return self.say("That folder overlaps the library, so it can't be linked.")
+        if folder not in self.lib.settings["linked_folders"]:
+            self.lib.settings["linked_folders"].append(folder)
+            self.lib.save_settings()
+            self.rescan()
+
+    # ---- events ----------------------------------------------------------
+    def eventFilter(self, obj, e):
+        if e.type() == QEvent.Resize and obj is self.list:
+            self.empty.resize(self.list.size())
+            self.header.update()
+        if obj is self.list.viewport():
+            return self.list_mouse(e)
+        if obj is self.search and e.type() in (QEvent.FocusIn, QEvent.FocusOut):
+            self.ring.setBlurRadius(38 if e.type() == QEvent.FocusIn else 0)
+        if e.type() != QEvent.KeyPress:
+            return super().eventFilter(obj, e)
+        key, ctrl, shift = e.key(), bool(e.modifiers() & Qt.ControlModifier), bool(e.modifiers() & Qt.ShiftModifier)
+        rows = self.selected()
+        typing = obj is self.search
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            if typing and self.is_url():
+                self.start_download()
+            elif rows:
+                self.reveal(rows[0].path) if ctrl else self.play(rows[0])
+        elif key == Qt.Key_Escape:
+            self.search.clear() if self.search.text() else self.close()
+        elif typing and key in (Qt.Key_Down, Qt.Key_Up, Qt.Key_PageDown, Qt.Key_PageUp):
+            QApplication.sendEvent(self.list, e)
+        elif ctrl and key == Qt.Key_C and not (typing and self.search.hasSelectedText()):
+            self.copy_path() if shift else self.copy_files()
+        elif ctrl and key == Qt.Key_D:
+            self.favourite()
+        elif ctrl and key == Qt.Key_F:
+            self.search.setFocus()
+            self.search.selectAll()
+        elif ctrl and key == Qt.Key_V and not typing:
+            self.search.setFocus()
+            self.search.selectAll()
+            self.search.paste()
+        elif key == Qt.Key_F2:
+            self.rename()
+        elif key == Qt.Key_Delete and not (typing and (self.search.hasSelectedText() or
+                                                       self.search.cursorPosition() < len(self.search.text()))):
+            self.recycle()
+        elif key == Qt.Key_Space and not (typing and self.search.text()):
+            self.toggle()  # in an empty search box a space is never wanted, so it's pause there too
+        elif not typing and not ctrl and e.text() and e.text().isprintable():
+            self.search.setFocus()
+            self.search.insert(e.text())
+        else:
+            return super().eventFilter(obj, e)
+        return True
+
+    def list_mouse(self, e):
+        """Clicking a cover plays it. Dragging from a cover still drags the file."""
+        if e.type() == QEvent.Wheel and e.angleDelta().y() and not e.modifiers():
+            self.glide(e.angleDelta().y() * 1.3)
+            return True
+        if e.type() in (QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+            index = self.list.indexAt(e.pos())
+            over = False
+            if index.isValid():
+                item = index.data(Qt.UserRole)
+                over = (is_audio(item.path) or is_video(item.path)) and \
+                    self.list.itemDelegate().cover_rect(self.list.visualRect(index)).contains(e.pos())
+            if over != self.over_cover:
+                self.over_cover = over
+                self.list.viewport().setCursor(Qt.PointingHandCursor if over else Qt.ArrowCursor)
+                self.list.viewport().update()
+            plain = e.modifiers() == Qt.NoModifier
+            if e.type() == QEvent.MouseButtonPress:
+                self.press = (e.pos(), index.row()) if over and plain and e.button() == Qt.LeftButton else None
+            elif e.type() == QEvent.MouseButtonRelease and self.press:
+                pos, row = self.press
+                self.press = None
+                if over and row == index.row() and (e.pos() - pos).manhattanLength() < QApplication.startDragDistance():
+                    self.play(index.data(Qt.UserRole))
+        return False
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls() and e.source() is None:
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        urls = e.mimeData().urls()
+        files = [u.toLocalFile() for u in urls if u.isLocalFile()]
+        e.setDropAction(Qt.CopyAction)
+        e.accept()
+        if urls and not files:
+            self.search.setText(urls[0].toString())
+            self.search.setFocus()
+            return
+        how, what = self.view_key
+        jobs = []
+        for f in files:
+            if not os.path.isfile(f) or L.ROOT in Path(f).resolve().parents:
+                continue
+            kind, category = L.kind_for(f), None
+            # dropping while a category is open files it there, when the type fits
+            if how == "cat" and (what[0] in (kind, "Files") or (what[0] == "SFX" and kind == "Songs")):
+                kind, category = what
+            elif how == "kind" and what == "SFX" and kind == "Songs":
+                kind = "SFX"
+            jobs.append((f, kind, category))
+        self.add_files(jobs)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.status.isVisible():
+            self.place_status()
+        QTimer.singleShot(0, self.show_details)
+
+    def summon(self):
+        if self.isVisible() and self.isActiveWindow():
+            return self.close()
+        if self.lib.settings["linked_folders"]:
+            self.rescan()
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        if not self.isVisible():
+            self.setWindowOpacity(0)
+            self.opener = QPropertyAnimation(self, b"windowOpacity", self)
+            self.opener.setDuration(150)
+            self.opener.setStartValue(0.0)
+            self.opener.setEndValue(1.0)
+            self.opener.start(QPropertyAnimation.DeleteWhenStopped)
+        self.show()
+        self.wake()
+        self.raise_()
+        self.activateWindow()
+        ctypes.windll.user32.SetForegroundWindow(wintypes.HWND(int(self.winId())))
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.listener.active = True
+
+    def closeEvent(self, e):
+        self.listener.active = False
+        self.player.pause()
+        self.lib.save_settings()
+        self.hide()
+        e.ignore()
+        if self.update_state[0] == "staged" and not self.jobs:
+            QTimer.singleShot(400, lambda: self.restart_app(hidden=True))  # nobody is looking: update now
+
+    # ---- settings and updates ----------------------------------------------
+    def open_settings(self, *_):
+        if not self.settings_dialog:
+            self.settings_dialog = SettingsDialog(self)
+        self.settings_dialog.folder.setText(str(L.ROOT))
+        self.settings_dialog.autostart.blockSignals(True)
+        self.settings_dialog.autostart.setChecked(STARTUP.exists())
+        self.settings_dialog.autostart.blockSignals(False)
+        self.settings_dialog.show_state()
+        self.settings_dialog.show()
+        self.settings_dialog.raise_()
+        self.settings_dialog.activateWindow()
+
+    def update_minutes(self):
+        return int(self.lib.settings.get("update_minutes", 60))
+
+    def set_update_minutes(self, minutes, save=True):
+        self.lib.settings["update_minutes"] = int(minutes)
+        if save:
+            self.lib.save_settings()
+        self.update_timer.stop()
+        if minutes and updater.enabled():
+            self.update_timer.start(int(minutes) * 60_000)
+
+    def check_updates(self, *_, quiet=False):
+        if self.updating and self.updating.isRunning():
+            return
+        if self.update_state[0] == "dev":
+            return self.settings_dialog and self.settings_dialog.show_state()
+        if not quiet:
+            self.update_state = ("checking", "")
+            if self.settings_dialog:
+                self.settings_dialog.show_state()
+        self.updating = UpdateCheck(self)
+        self.updating.done.connect(lambda status, text: self.on_update(status, text, quiet))
+        self.updating.start()
+
+    def on_update(self, status, text, quiet):
+        was = self.update_state
+        if quiet and status == "error":
+            status, text = was if was[0] in ("staged", "latest") else (status, text)
+        self.update_state = (status, text)
+        if self.settings_dialog:
+            self.settings_dialog.show_state()
+        if status == "staged" and was != (status, text):
+            if self.isVisible():
+                self.say(f"Stash {text} is ready. It installs itself next time you hide Stash.", 10000)
+            elif not self.jobs:
+                self.restart_app(hidden=True)
+
+    def restart_app(self, hidden=False):
+        self.lib.save_settings()
+        if self.tray:
+            self.tray.hide()
+        if self.server:
+            self.server.close()  # or the new copy would think this one is still running
+        updater.relaunch(["--hidden"] if hidden else [])
+        os._exit(0)
+
+    def move_library(self, *_):
+        chosen = QFileDialog.getExistingDirectory(self if self.isVisible() else None, "Choose your library folder",
+                                                  str(L.ROOT))
+        if chosen and Path(os.path.normpath(chosen)) != L.ROOT:
+            self.lib.save_settings()
+            set_library(Path(os.path.normpath(chosen)))
+            self.restart_app()
+
+
+STARTUP = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup/Stash.lnk"
+
+
+def set_autostart(on):
+    if not on:
+        STARTUP.unlink(missing_ok=True)
+        return
+
+    def q(s):
+        return "'" + str(s).replace("'", "''") + "'"
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    script = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut({q(STARTUP)});$s.TargetPath={q(pythonw)};"
+              f"$s.Arguments={q(chr(34) + str(Path(__file__).resolve()) + chr(34) + ' --hidden')};"
+              f"$s.WorkingDirectory={q(L.APP)};$s.IconLocation={q(L.APP / 'stash.ico')};$s.Save()")
+    subprocess.run(["powershell", "-NoProfile", "-Command", script], creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def first_run():
+    """No library chosen yet (a fresh install): ask where songs should live."""
+    default = Path.home() / "Music" / "Stash"
+    box = QMessageBox()
+    box.setWindowTitle("Welcome to Stash")
+    box.setIcon(QMessageBox.NoIcon)
+    box.setText("Where should Stash keep your stuff?")
+    box.setInformativeText(
+        "Stash keeps your songs, videos and sound effects in one folder, with Songs, Videos, SFX, Images "
+        "and Files sorted into genre folders inside it.\n\n"
+        "Already have a folder of songs? Choose it and they will show up straight away "
+        "(loose files appear under Unsorted). Nothing gets deleted.")
+    use = box.addButton(f"Use {default}", QMessageBox.AcceptRole)
+    pick = box.addButton("Choose a folder…", QMessageBox.ActionRole)
+    box.setDefaultButton(use)
+    box.exec_()
+    folder = default
+    if box.clickedButton() is pick:
+        chosen = QFileDialog.getExistingDirectory(None, "Choose your library folder", str(Path.home()))
+        if chosen:
+            folder = Path(os.path.normpath(chosen))
+    set_library(folder)
+
+
+def set_library(folder):
+    L.DATA.mkdir(parents=True, exist_ok=True)
+    settings = L._load("settings.json", {})
+    settings["library"] = str(folder)
+    L._save("settings.json", settings)
+    L.ROOT = Path(folder)
+
+
+def log_error(*error):
+    """One bad event should never take the whole app down."""
+    L.DATA.mkdir(exist_ok=True)
+    with open(L.DATA / "errors.log", "a", encoding="utf-8") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S") + chr(10) + "".join(traceback.format_exception(*error)))
+
+
+def main():
+    sys.excepthook = log_error
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Stash.Library")
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    sock = QLocalSocket()
+    sock.connectToServer(SERVER)
+    if sock.waitForConnected(250):  # already running: just bring it up
+        ctypes.windll.user32.AllowSetForegroundWindow(-1)
+        sock.write(b"show")
+        sock.waitForBytesWritten(500)
+        return 0
+    QLocalServer.removeServer(SERVER)
+    server = QLocalServer()
+    server.listen(SERVER)
+    ui.load_fonts()
+    app.setFont(ui.ui_font(13))
+    app.setStyleSheet(ui.stylesheet())
+    icon = app_icon()
+    app.setWindowIcon(icon)
+    if not L.has_library_setting():
+        first_run()
+    lib = L.Library()
+    win = Window(lib)
+    win.server = server
+
+    def incoming():
+        server.nextPendingConnection().close()
+        if not (win.isVisible() and win.isActiveWindow()):
+            win.summon()
+    server.newConnection.connect(incoming)
+
+    hook = HotkeyFilter({0xB17: win.summon, 0xB18: win.grab_current})
+    app.installNativeEventFilter(hook)
+    hot = lib.settings["hotkey"]
+    ok = register_hotkey(hot)
+    grab_key = lib.settings.setdefault("grab_hotkey", "Ctrl+Alt+D")
+    grab_ok = register_hotkey(grab_key, 0xB18)
+
+    tray = QSystemTrayIcon(icon)
+    tray.setToolTip(f"Stash  ({hot})" if ok else "Stash")
+    menu = QMenu()
+    menu.addAction("Open", win.summon)
+    menu.addAction("Download what's playing" + (chr(9) + grab_key if grab_ok else ""), win.grab_current)
+    menu.addAction("Open library folder", lambda: os.startfile(str(L.ROOT)))
+    menu.addAction("Link another folder…", lambda: (win.show(), win.link_folder()))
+    menu.addAction("Settings…", lambda: (win.summon(), win.open_settings()))
+    menu.addSeparator()
+
+    def leave():
+        lib.save_settings()
+        tray.hide()
+        os._exit(0)  # don't hang on a download thread that is mid-transfer
+    menu.addAction("Quit", leave)
+    tray.setContextMenu(menu)
+    tray.activated.connect(lambda r: win.summon() if r == QSystemTrayIcon.Trigger else None)
+    tray.show()
+    win.tray = tray
+    win.notify = lambda title, text: tray.showMessage(title, text, icon, 4000)
+    if not ok:
+        win.say(f'{hot} is used by another app. Change "hotkey" in settings.json (%LOCALAPPDATA%/Stash).', 0)
+    elif not grab_ok:
+        win.say(f'{grab_key} is used by another app. Change "grab_hotkey" in settings.json (%LOCALAPPDATA%/Stash).', 0)
+    if "--hidden" not in sys.argv:
+        win.summon()
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

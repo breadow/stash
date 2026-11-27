@@ -1,0 +1,233 @@
+"""File-system side of Stash. The folders ARE the library: <Kind>/<Category>/file."""
+import json
+import os
+import re
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+APP = Path(__file__).resolve().parent
+# settings, covers and cache; kept out of OneDrive. STASH_DATA lets a test run use a scratch folder.
+DATA = Path(os.environ.get("STASH_DATA") or Path(os.environ["LOCALAPPDATA"]) / "Stash")
+
+
+def has_library_setting():
+    try:
+        return bool(json.loads((DATA / "settings.json").read_text("utf-8")).get("library"))
+    except (OSError, ValueError):
+        return False
+
+
+def _library_folder():
+    """Where the music and videos live. Change "library" in settings.json to point somewhere else."""
+    try:
+        chosen = json.loads((DATA / "settings.json").read_text("utf-8")).get("library")
+    except (OSError, ValueError):
+        chosen = None
+    return Path(chosen) if chosen else Path.home() / "Music" / "Stash"
+
+
+ROOT = _library_folder()
+KINDS = ["Songs", "Videos", "SFX", "Images", "Files"]
+UNSORTED = "Unsorted"
+
+EXTS = {
+    "Songs": {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus", ".aac", ".wma"},
+    "Videos": {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"},
+    "Images": {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".psd"},
+}
+IGNORED = {"desktop.ini", "thumbs.db"}
+AUDIO = EXTS["Songs"]
+VIDEO = EXTS["Videos"]
+
+# First match wins, so specific styles come before broad ones.
+GENRE_WORDS = [
+    ("Frenchcore", ["frenchcore"]),
+    ("Hardtekk", ["hardtekk", "hardtek", "tekk"]),
+    ("Hardstyle & Jumpstyle", ["hardstyle", "jumpstyle", "rawstyle", "hardcore"]),
+    ("Nightcore & Sped Up", ["nightcore", "sped up", "sped-up", "speed up"]),
+    ("Funk & Phonk", ["phonk", "funk", "montagem"]),
+    ("Drum & Bass", ["drum & bass", "drum and bass", "drum n bass", "dnb", "liquicity", "jungle"]),
+    ("Rap", ["hip hop", "hip-hop", "hiphop", "rap", "trap", "screw", "playboi carti",
+             "ken carson", "soulja boy", "drake", "bladee", "yung lean", "lil b"]),
+    ("Game OST", ["banjo", "soundtrack", "ost", "video game"]),
+    ("Electronic", ["electronic", "edm", "techno", "trance", "house", "dubstep"]),
+    ("Pop & Rock", ["pop", "rock", "metal", "indie", "alternative"]),
+]
+
+
+def guess_genre(text):
+    text = text.lower()
+    for genre, words in GENRE_WORDS:
+        for word in words:
+            # whole words only, so "rap" does not match "rapture"
+            if re.search(r"(?<![a-z0-9])" + re.escape(word) + r"(?![a-z0-9])", text):
+                return genre
+    return UNSORTED
+
+
+def kind_for(path):
+    ext = os.path.splitext(path)[1].lower()
+    return next((k for k, e in EXTS.items() if ext in e), "Files")
+
+
+def clean(name):
+    name = "".join(c for c in name if c not in '<>:"/\\|?*' and ord(c) > 31).strip(" .")
+    if not name:
+        raise ValueError("That name can't be used for a file or folder.")
+    return name
+
+
+@dataclass
+class Item:
+    path: str
+    kind: str
+    category: str
+    mtime: float
+    size: int
+    linked: bool = False
+    fid: str = ""
+    links: int = 1
+
+    @property
+    def name(self):
+        return os.path.splitext(os.path.basename(self.path))[0]
+
+    @property
+    def title(self):
+        return " ".join(self.name.replace("_KLICKAUD", "").replace("_", " ").split())
+
+
+def _load(name, default):
+    try:
+        return json.loads((DATA / name).read_text("utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _save(name, value):
+    DATA.mkdir(exist_ok=True)
+    tmp = DATA / (name + ".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=1), "utf-8")
+    os.replace(tmp, DATA / name)
+
+
+class Library:
+    def __init__(self):
+        for kind in KINDS:
+            (ROOT / kind).mkdir(parents=True, exist_ok=True)
+        self.settings = {"library": str(ROOT), "hotkey": "Ctrl+Alt+Space", "linked_folders": [], "volume": 50,
+                         **_load("settings.json", {})}
+        self.favs = set(_load("favourites.json", []))
+
+    def save_settings(self):
+        _save("settings.json", self.settings)
+
+    @staticmethod
+    def key(path):
+        try:
+            return Path(path).relative_to(ROOT).as_posix()
+        except ValueError:
+            return str(path)
+
+    def is_fav(self, path):
+        return self.key(path) in self.favs
+
+    def toggle_fav(self, path):
+        self.favs ^= {self.key(path)}
+        _save("favourites.json", sorted(self.favs))
+
+    def _rekey(self, old, new):
+        if self.key(old) in self.favs:
+            self.favs.discard(self.key(old))
+            self.favs.add(self.key(new))
+            _save("favourites.json", sorted(self.favs))
+
+    def categories(self, kind):
+        try:
+            return sorted((e.name for e in os.scandir(ROOT / kind) if e.is_dir()), key=str.lower)
+        except OSError:
+            return []
+
+    def scan(self):
+        items, seen = [], set()
+
+        def add(path, kind, category, linked=False):
+            name = os.path.basename(path)
+            if name.lower() in IGNORED or name.startswith((".", "~")):
+                return
+            try:
+                st = os.stat(path)
+            except OSError:
+                return
+            if st.st_nlink > 1:  # the same file kept at an old path for AE projects
+                if (st.st_dev, st.st_ino) in seen:
+                    return
+                seen.add((st.st_dev, st.st_ino))
+            items.append(Item(path, kind, category, st.st_mtime, st.st_size, linked,
+                              f"{st.st_ino:x}-{st.st_size}", st.st_nlink))
+
+        for kind in KINDS:
+            base = ROOT / kind
+            for folder, _, files in os.walk(base):
+                rel = Path(folder).relative_to(base).parts
+                for f in files:
+                    add(os.path.join(folder, f), kind, rel[0] if rel else UNSORTED)
+        for entry in os.scandir(ROOT):  # loose files, e.g. from running ytmp3.py directly
+            if entry.is_file() and not entry.name.lower().endswith((".py", ".bat", ".lnk")):
+                add(entry.path, kind_for(entry.path), UNSORTED)
+        for base in self.settings["linked_folders"]:
+            for folder, _, files in os.walk(base):
+                rel = Path(folder).relative_to(base).parts
+                for f in files:
+                    kind = kind_for(f)
+                    if kind != "Files":
+                        add(os.path.join(folder, f), kind, rel[0] if rel else Path(base).name, True)
+        items.sort(key=lambda i: i.mtime, reverse=True)
+        return items
+
+    @staticmethod
+    def free_path(folder, filename):
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        stem, ext = os.path.splitext(filename)
+        target, n = folder / filename, 2
+        while target.exists():
+            target, n = folder / f"{stem} ({n}){ext}", n + 1
+        return target
+
+    def same_file(self, path):
+        """Other names of this file in the library root (kept alive for old After Effects projects)."""
+        me = os.stat(path)
+        return [e.path for e in os.scandir(ROOT) if e.is_file() and e.path != str(path)
+                and (os.stat(e.path).st_dev, os.stat(e.path).st_ino) == (me.st_dev, me.st_ino)]
+
+    def move(self, path, kind, category):
+        folder = ROOT / kind / clean(category)
+        if Path(path).parent == folder:
+            return path
+        target = self.free_path(folder, os.path.basename(path))
+        os.rename(path, target)
+        self._rekey(path, target)
+        return str(target)
+
+    def rename(self, path, stem):
+        src = Path(path)
+        target = src.with_name(clean(stem) + src.suffix)
+        if target == src:
+            return path
+        if target.exists() and target.name.lower() != src.name.lower():
+            raise FileExistsError("Something with that name already exists there.")
+        src.rename(target)
+        self._rekey(path, target)
+        return str(target)
+
+    def add_copy(self, path, kind=None, category=None):
+        kind = kind or kind_for(path)
+        category = category or (guess_genre(os.path.basename(path)) if kind == "Songs" else UNSORTED)
+        target = self.free_path(ROOT / kind / clean(category), os.path.basename(path))
+        shutil.copy2(path, target)
+        now = time.time()
+        os.utime(target, (now, now))  # show up under Recent
+        return str(target)
