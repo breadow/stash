@@ -1503,10 +1503,11 @@ class HitRow(QStyledItemDelegate):
     """
     SIZE, GAP = 34, 6
 
-    def __init__(self, parent=None, expect=0, buttons=False, status=None, cover_click=False):
+    def __init__(self, parent=None, expect=0, buttons=False, status=None, cover_click=False, cover_action="preview"):
         super().__init__(parent)
         self.expect, self.buttons = expect, buttons
-        self.cover_click = cover_click  # the cover is a play-preview button too (online search results)
+        self.cover_click = cover_click  # the cover (or track number) is a button too
+        self.cover_action = cover_action  # 'preview': the 30 s preview (search); 'full': the whole song (album / artist)
         self.status = status or (lambda h: ("", "", 0.0))
         self.hot = None  # (row, slot) under the mouse
 
@@ -1526,6 +1527,12 @@ class HitRow(QStyledItemDelegate):
     def spec(self, h, slot):
         """(action or '' when it can't be clicked, glyph, tooltip, look) for one of a row's buttons."""
         got, heard, _ = self.status(h)
+        if slot == "cover" and self.cover_action == "full":
+            if h.get("have"):
+                return "play", PLAY, "Play", ""
+            return {"loading-full": ("full", "", "Getting the song… (click to stop)", "loading"),
+                    "playing-full": ("full", STOP, "Stop", "playing")}.get(
+                heard, ("full", PLAY, "Play the whole song from the start", ""))
         if slot == "cover":
             slot = "preview"
         if slot == "preview":
@@ -1590,6 +1597,27 @@ class HitRow(QStyledItemDelegate):
                 # the play triangle looks off-centre when it's centred on its box
                 p.drawText(c.translated(1 if glyph == PLAY else 0, 0), Qt.AlignCenter, glyph)
 
+    def paint_number_button(self, p, box, h, row):
+        """Play / stop where a track number was, with a spinner or progress ring around it."""
+        _, _, progress = self.status(h)
+        action, glyph, _, look = self.spec(h, "cover")
+        p.save()
+        ring = QRectF(box.center().x() - 13, box.center().y() - 13, 26, 26)
+        if look in ("loading", "playing"):
+            p.setPen(QPen(QColor(255, 255, 255, 40), 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(ring)
+            p.setPen(QPen(accent(), 2, Qt.SolidLine, Qt.RoundCap))
+            if look == "loading":
+                p.drawArc(ring, int(-(time.monotonic() * 360) % 360 * 16), 100 * 16)
+            elif progress > 0:
+                p.drawArc(ring, 90 * 16, int(-progress * 360 * 16))
+        if glyph:
+            p.setFont(ui_font(12 if glyph == PLAY else 11, family=ICONS))
+            p.setPen(QColor(TEXT))
+            p.drawText(ring.translated(1 if glyph == PLAY else 0, 0), Qt.AlignCenter, glyph)
+        p.restore()
+
     def paint_cover_button(self, p, box, h, row):
         """Play / stop over the cover while it's under the mouse or its preview is on, with progress around it."""
         _, heard, progress = self.status(h)
@@ -1636,10 +1664,14 @@ class HitRow(QStyledItemDelegate):
         num = h.get("num")
         box = QRect(r.left() + 9, r.top() + (r.height() - 50) // 2, 50, 50)
         if num:
-            p.setFont(ui_font(14, QFont.Medium))
-            p.setPen(tint if h.get("current") else dim())
-            p.drawText(QRect(r.left() + 6, r.top(), 34, r.height()), Qt.AlignCenter, str(num))
             box = QRect(r.left() + 6, r.top(), 34, r.height())
+            look = self.spec(h, "cover")[3] if self.cover_click else ""
+            if self.cover_click and (self.hot == (index.row(), "cover") or look in ("loading", "playing")):
+                self.paint_number_button(p, box, h, index.row())  # the number turns into play / stop
+            else:
+                p.setFont(ui_font(14, QFont.Medium))
+                p.setPen(tint if h.get("current") else dim())
+                p.drawText(box, Qt.AlignCenter, str(num))
         elif pm is not None and not pm.isNull():
             p.drawPixmap(box, pm)
         else:

@@ -122,16 +122,65 @@ def resolve(h, clip=False):
     return from_ytdlp("ytsearch1:" + q, h.get("duration", 0), clip)
 
 
+def download_audio(target):
+    """The whole song as a file the player can play (m4a / mp3), in the temp folder."""
+    import yt_dlp
+    os.makedirs(CLIPS, exist_ok=True)
+    base = os.path.join(CLIPS, f"full_{os.getpid()}_{time.time_ns()}")
+    opts = {"quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True, "playlist_items": "1",
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best", "outtmpl": base + ".%(ext)s"}
+    problem = None
+    for client in (None, "android"):  # without a JavaScript runtime YouTube only answers the android client
+        try:
+            run = dict(opts, extractor_args={"youtube": {"player_client": [client]}}) if client else opts
+            with yt_dlp.YoutubeDL(run) as ydl:
+                ydl.download([target])
+            break
+        except Exception as e:
+            problem = e
+    got = [os.path.join(CLIPS, f) for f in os.listdir(CLIPS)
+           if f.startswith(os.path.basename(base) + ".") and not f.endswith(".part")]
+    if not got:
+        raise RuntimeError(str(problem or "Couldn't get this song."))
+    path = got[0]
+    if os.path.splitext(path)[1].lstrip(".").lower() in PLAYABLE:
+        return path
+    out = base + ".mp3"  # webm / opus: Windows' player can't play those
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", path, "-vn", "-c:a", "libmp3lame",
+                        "-q:a", "4", out], capture_output=True, timeout=300,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    _remove(path)
+    if r.returncode or not os.path.exists(out):
+        raise RuntimeError("Couldn't convert this song to play it.")
+    return out
+
+
+def full_song(h):
+    """(file, 0, True): the whole song from the start. The song's own page for YouTube / SoundCloud uploads; for
+    catalogue songs and DRM-locked SoundCloud ones, the same recording found on YouTube by its length."""
+    if h.get("source") in ("YouTube", "SoundCloud") and not h.get("locked") and h.get("url"):
+        return download_audio(h["url"]), 0, True
+    import listening
+    t = listening.Track(app="Deezer", title=h.get("title", ""), artist=h.get("artist", ""), album=h.get("album", ""),
+                        duration=h.get("duration", 0), playing=False)
+    try:
+        hits, _ = listening.find(t)
+    except Exception:
+        hits = []
+    target = hits[0][0] if hits else "ytsearch1:" + f"{h.get('artist', '')} {h.get('title', '')} audio".strip()
+    return download_audio(target), 0, True
+
+
 class Resolve(QThread):
     done = pyqtSignal(int, str, int, bool, str)  # token, source, start ms, is a temp clip, problem
 
-    def __init__(self, token, hit, clip=False):
+    def __init__(self, token, hit, clip=False, full=False):
         super().__init__()
-        self.token, self.hit, self.clip = token, hit, clip
+        self.token, self.hit, self.clip, self.full = token, hit, clip, full
 
     def run(self):
         try:
-            src, start, is_clip = resolve(self.hit, self.clip)
+            src, start, is_clip = full_song(self.hit) if self.full else resolve(self.hit, self.clip)
             self.done.emit(self.token, src, start, is_clip, "")
         except Exception as e:
             self.done.emit(self.token, "", 0, False, str(e) or "Couldn't play a preview of this song.")
@@ -154,6 +203,7 @@ class Previewer(QObject):
         super().__init__(parent)
         self.key, self.state, self.hit, self.token = "", "", None, 0
         self.start_ms, self.seek_to, self.clip = 0, None, ""
+        self.full = False  # the whole song from the start, rather than a 30 second preview
         self.volume, self.muted = 80, False
         self.threads, self.old_clips = [], []
         self.player = QMediaPlayer(self)
@@ -173,25 +223,32 @@ class Previewer(QObject):
 
     # ---- control ---------------------------------------------------------
     def status(self, h):
-        """'loading' / 'playing' if this hit is the one previewing, else ''."""
-        return self.state if self.state and key(h) == self.key else ""
+        """'loading' / 'playing' if this hit is the one previewing ('loading-full' / 'playing-full' when it's the
+        whole song), else ''."""
+        if not self.state or key(h) != self.key:
+            return ""
+        return self.state + ("-full" if self.full else "")
 
     def progress(self):
         if self.state != "playing":
             return 0.0
+        if self.full:
+            total = self.player.duration() or (self.hit or {}).get("duration", 0) * 1000
+            return max(0.0, min(1.0, self.player.position() / total)) if total else 0.0
         return max(0.0, min(1.0, (self.player.position() - self.start_ms) / LENGTH))
 
-    def toggle(self, h):
-        if self.state and key(h) == self.key:
+    def toggle(self, h, full=False):
+        if self.state and key(h) == self.key and self.full == full:
             self.stop()
         else:
-            self.play(h)
+            self.play(h, full=full)
 
-    def play(self, h, clip=False):
+    def play(self, h, clip=False, full=False):
         self.stop(quiet=True)
         self.token += 1
+        self.full = full
         self.key, self.hit, self.state = key(h), dict(h), "loading"
-        job = Resolve(self.token, self.hit, clip)
+        job = Resolve(self.token, self.hit, clip, full)
         job.done.connect(self.on_resolved)
         job.finished.connect(lambda: self.threads.remove(job))
         self.threads.append(job)
@@ -290,7 +347,7 @@ class Previewer(QObject):
             self.ticker.stop()  # the spinner's done; the progress ring moves with the position from here
             self.started.emit()
         if self.state == "playing":
-            if ms >= self.start_ms + LENGTH:
+            if not self.full and ms >= self.start_ms + LENGTH:
                 self.stop()
             else:
                 self.changed.emit()
@@ -300,7 +357,7 @@ class Previewer(QObject):
             return
         hit, streamed = self.hit, self.player.media().canonicalUrl().scheme().startswith("http")
         source = hit.get("source", "")
-        if streamed and source in ("YouTube", "SoundCloud") and not hit.get("locked"):
+        if streamed and not self.full and source in ("YouTube", "SoundCloud") and not hit.get("locked"):
             return self.play(hit, clip=True)  # the stream didn't play here: cut a clip instead
         title = hit.get("title", "")
         self.stop()

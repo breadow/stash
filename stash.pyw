@@ -2043,6 +2043,14 @@ class Window(QWidget):
             self.previewer.toggle(h)
         elif act == "play":  # in the library already (album / artist pages)
             self.browse_act(h)
+        elif act == "full":  # album / artist pages: the whole song from the start
+            # a double-click on the picture arrives as two clicks: the second one mustn't stop what the first started
+            last = getattr(self, "full_click", (None, 0.0))
+            now = time.monotonic()
+            self.full_click = (preview.key(h), now)
+            if last[0] == preview.key(h) and now - last[1] < QApplication.doubleClickInterval() / 1000:
+                return
+            self.browse_act(h)
         elif act == "get":
             self.web_get(h) if web else self.browse_get_all([h])
 
@@ -2752,7 +2760,7 @@ class Window(QWidget):
         if item:
             return self.play(item)
         self.preview_web = False
-        self.previewer.toggle(h)  # not in the library: hear it first (its row has a download button)
+        self.previewer.toggle(h, full=True)  # not in the library: the whole song, from the start
 
     def browse_get_all(self, hits):
         for h in hits:
@@ -3657,8 +3665,16 @@ class Window(QWidget):
             self.update_if_idle()
 
     def idle(self):
-        """Nobody is using Stash right now: hidden, silent, nothing downloading or being made."""
-        busy = self.playing() or self.wanted or self.seek_after or any(j.isRunning() for j in self.jobs)
+        """Nobody is using Stash right now: hidden, silent, nothing downloading or being made. Only then may an
+        update restart it, so nothing you're listening to or waiting for is cut off."""
+        busy = (self.playing() or self.wanted or self.seek_after
+                or any(j.isRunning() for j in self.jobs)
+                or self.dl_queue or self.dl_running  # downloads still waiting their turn count too
+                or self.previewer.state  # a preview, or a whole song from an album / artist page
+                or self.remote_loop  # Stash is keeping Spotify / a browser song on loop itself
+                or getattr(self, "replacing", None)  # a song being replaced with its edited version
+                or self.pool.activeThreadCount()  # effects being applied, covers and waveforms being made
+                or any(j.isRunning() for j in self.page_jobs + self.web_threads))
         dialogs = self.settings_dialog and self.settings_dialog.isVisible()
         return not self.isVisible() and not busy and not dialogs
 

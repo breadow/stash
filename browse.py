@@ -624,7 +624,7 @@ class Page(QScrollArea):
         self.skeleton = Skeleton()  # stand-in rows while a page loads
         lay.addWidget(self.skeleton)
         self.songs = QListWidget()
-        self.songs.setItemDelegate(ui.HitRow(self.songs, buttons=True))  # the window sets its status()
+        self.songs.setItemDelegate(ui.HitRow(self.songs, buttons=True, cover_click=True, cover_action="full"))  # the window sets its status()
         self.songs.setMouseTracking(True)
         self.hit_buttons = ui.HitButtons(self.songs)
         self.songs.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -632,9 +632,8 @@ class Page(QScrollArea):
         self.songs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.songs.itemDoubleClicked.connect(lambda it: self.act.emit(it.data(Qt.UserRole)))
         lay.addWidget(self.songs)
-        self.hint = QLabel("Double-click a song to play it, or to hear a preview if it isn't in your library yet.",
-                           objectName="dim")
-        lay.addWidget(self.hint)
+        self.hint = QLabel()  # no help line under the songs: the buttons' tooltips say what they do
+        self.hint.hide()
         lay.addSpacing(10)
         self.albums_head = QLabel("Albums and singles", objectName="big")
         self.albums = Shelf()
@@ -691,7 +690,7 @@ class Page(QScrollArea):
             # album pages number their songs; an artist's songs show their own album cover
             it.setData(Qt.UserRole + 1, None if h.get("num") else _pix(pics.get(h["thumb"]), 50, False, 9))
             self.songs.addItem(it)
-        for w in (self.songs_head, self.songs, self.hint):
+        for w in (self.songs_head, self.songs):
             w.setVisible(bool(page["tracks"]))
         self.refresh()
         for head, shelf, key in ((self.albums_head, self.albums, "albums"), (self.related_head, self.related, "related")):
