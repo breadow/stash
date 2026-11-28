@@ -4,6 +4,7 @@ Windows already collects this for the volume flyout, so no logins or browser add
 """
 import asyncio
 import re
+import threading
 import time
 from dataclasses import dataclass, field, replace
 
@@ -64,16 +65,22 @@ class Listener(QThread):
     changed = pyqtSignal(list)
     snapshot = pyqtSignal(list)
     unavailable = pyqtSignal(str)
+    refused = pyqtSignal(str, str)  # app id, action: the player said no
 
     def __init__(self):
         super().__init__()
         self.active, self.wanted, self.covers = False, False, {}
-        self.commands, self.poke = [], False
+        self.commands, self.poke, self.lock = [], False, threading.Lock()
         self.listen_always = False  # keep reading while hidden (when Stash is the remote for something)
 
     def send(self, app_id, action, value=None):
         """play_pause / next / previous / pause / seek (seconds), for the player with this app id."""
-        self.commands.append((app_id, action, value))
+        with self.lock:
+            if action == "seek":
+                # Dragging along the bar asks for dozens of seeks a second. Only the newest one matters, and flooding
+                # a browser with the rest can wedge its media controls until the page is reloaded.
+                self.commands = [c for c in self.commands if not (c[0] == app_id and c[1] == "seek")]
+            self.commands.append((app_id, action, value))
         self.poke = True
 
     def run(self):
@@ -88,7 +95,9 @@ class Listener(QThread):
         while True:
             now = time.monotonic()
             while self.commands:
-                await self.command(manager, *self.commands.pop(0))
+                with self.lock:
+                    job = self.commands.pop(0)
+                await self.command(manager, *job)
             if self.wanted or self.poke or ((self.active or self.listen_always) and now - polled > 1.0):
                 polled, self.poke = now, False
                 try:
@@ -122,10 +131,12 @@ class Listener(QThread):
                     from winrt.windows.media import MediaPlaybackAutoRepeatMode
                     await s.try_change_auto_repeat_mode_async(MediaPlaybackAutoRepeatMode(value))
                 elif action == "seek":
-                    await s.try_change_playback_position_async(int(value * 10_000_000))  # 100 ns steps
+                    ok = await s.try_change_playback_position_async(int(value * 10_000_000))  # 100 ns steps
+                    if not ok and not any(c[0] == app_id and c[1] == "seek" for c in self.commands):
+                        self.refused.emit(app_id, action)  # only the last of a burst is worth a message
             except Exception:
                 pass
-            await asyncio.sleep(0.15)  # give the player a moment before we read its new state
+            await asyncio.sleep(0.05 if action == "seek" else 0.15)  # give the player a moment before we read it
             self.poke = True
             return
 

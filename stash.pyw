@@ -967,6 +967,7 @@ class Window(QWidget):
         self.listener = listening.Listener()
         self.listener.changed.connect(self.on_heard)
         self.listener.snapshot.connect(self.on_snapshot)
+        self.listener.refused.connect(self.on_refused)
         self.notify = lambda title, text: None
         self.muted = False
         self.lamp, self.lamp_from, self.lamp_to = (None, QColor(ui.ACCENT)), QColor(ui.ACCENT), QColor(ui.ACCENT)
@@ -2556,8 +2557,10 @@ class Window(QWidget):
     def seek_to(self, f):
         r = self.remote()
         if r:
-            if not r.can_seek:
-                return self.say(f"{r.app} doesn't let other apps jump around in the song.", 3000)
+            if r.duration <= 0:
+                return self.say(f"{r.app} hasn't said how long this song is, so Stash can't jump around in it.", 3000)
+            # Ask even when the player says it can't seek: browsers drop that flag for a moment while a new song
+            # loads, and the player itself tells us (on_refused) if it really won't.
             self.listener.send(r.app_id, "seek", f * r.duration)
             r.position, r.updated = f * r.duration, time.time()
             self.seek_hold = (r.key, r.position, r.updated)
@@ -2566,6 +2569,14 @@ class Window(QWidget):
         self.player.setPosition(ms)
         self.at_ms, self.at_time = float(ms), time.perf_counter()
         self.wake()
+
+    def on_refused(self, app_id, action):
+        r = self.remote()
+        if action == "seek" and r and r.app_id == app_id:
+            self.seek_hold = None  # let the bar go back to where the song really is
+            hint = " Reloading the tab usually fixes that." if r.browser else ""
+            self.say(f"{r.app} wouldn't jump to that spot.{hint}", 3500)
+            self.wake()
 
     def toggle_mute(self, *_):
         self.muted = not self.muted
@@ -3924,15 +3935,23 @@ def stamp_shortcuts():
             method(link, 10, wintypes.LPWSTR, c_int)(link, args, 2048)  # GetArguments
             if me not in args.value.lower():
                 continue  # someone else's "Stash"
+            target = ctypes.create_unicode_buffer(2048)
+            method(link, 3, wintypes.LPWSTR, c_int, c_void_p, wintypes.DWORD)(link, target, 2048, None, 0)  # GetPath
+            # Windows hands a shortcut's taskbar ID to every window of the program it starts. When that program is a
+            # Python shared with other apps (FriendTrace, say), they would all land on Stash's button. So only a
+            # Python of Stash's own (its .venv) gets the ID, and a shared one has it taken off again.
+            own = Path(target.value).resolve().is_relative_to(Path(__file__).resolve().parent) if target.value else False
             method(link, 0, POINTER(GUID), POINTER(c_void_p))(
                 link, byref(guid("{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}")), byref(props))  # IPropertyStore
             have = PROPVARIANT()
             method(props, 5, POINTER(PROPERTYKEY), POINTER(PROPVARIANT))(props, byref(key), byref(have))
-            if have.vt == 31 and have.value.pwszVal == APP_ID:
+            stamped = have.vt == 31 and have.value.pwszVal == APP_ID
+            if stamped == own:
                 continue  # already right (the value is small and stays allocated; not worth freeing)
-            v = PROPVARIANT()
-            v.vt = 31
-            v.value.pwszVal = APP_ID
+            v = PROPVARIANT()  # VT_EMPTY: removes the ID
+            if own:
+                v.vt = 31
+                v.value.pwszVal = APP_ID
             method(props, 6, POINTER(PROPERTYKEY), POINTER(PROPVARIANT))(props, byref(key), byref(v))
             method(props, 7)(props)  # Commit
             method(persist, 6, wintypes.LPCWSTR, wintypes.BOOL)(persist, None, True)  # Save in place

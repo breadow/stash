@@ -911,24 +911,14 @@ class Wave(QWidget):
             self.shown = self.target  # normal playback: exact, never lagging behind the music
         else:
             self.shown += gap * (1 - math.exp(-dt * 14))  # seek: glide there
-        self.bass, self.energy = bass, energy
+        # the beat only breathes through the playhead, smoothed so it never flickers
+        self.bass += (bass - self.bass) * (1 - math.exp(-dt * 6))
+        self.energy = energy
         if self.peaks:
             self.grow = min(1.0, self.grow + dt / 0.9)
         self.hover_mix += ((1.0 if self.hover is not None else 0.0) - self.hover_mix) * (1 - math.exp(-dt * 12))
-        if bass > 0.62 and bass - self.last_bass > 0.10 and len(self.sparks) < 36:  # a kick: throw sparks
-            x = self.shown * self.width()
-            for _ in range(3):
-                self.sparks.append([x, self.height() / 2, random.uniform(-46, 18), random.uniform(-58, 58),
-                                    0.0, random.uniform(0.45, 0.95), random.uniform(1.0, 2.2)])
-        self.last_bass += (bass - self.last_bass) * (1 - math.exp(-dt * 18))
-        for s in self.sparks:
-            s[0] += s[2] * dt
-            s[1] += s[3] * dt
-            s[3] *= 1 - 1.6 * dt
-            s[4] += dt
-        self.sparks = [s for s in self.sparks if s[4] < s[5]]
         self.update()
-        return bool(self.sparks) or 0 < self.grow < 1 or abs(gap) > 0.0005 or 0.01 < self.hover_mix < 0.99
+        return 0 < self.grow < 1 or abs(gap) > 0.0005 or 0.01 < self.hover_mix < 0.99
 
     # -- painting ----------------------------------------------------------
     def paintEvent(self, _):
@@ -953,18 +943,7 @@ class Wave(QWidget):
             t = min(1.0, max(0.0, self.grow * 1.8 - 0.8 * i / cols))
             ease = 1 - (1 - t) ** 3
             bar = max(3.0, v * v * room * ease)
-            near = math.exp(-((x - head) / 34.0) ** 2)
-            if self.energy > 0.01:
-                # the music pushes the bars around the playhead, with a ripple running through the played part
-                bar += near * (5 + 17 * self.bass) * self.energy
-                if x < head:
-                    bar += 2.4 * self.energy * (0.5 + 0.5 * math.sin(self.clock * 5.2 - (head - x) * 0.035))
-            bars.append((x, min(h - 8.0, bar), near))
-        for x, bar, near in bars:  # soft light behind what has been played
-            if x < head:
-                p.setBrush(alpha(self.color, 22 + 60 * near * (0.4 + self.bass)))
-                g = 3 + 3 * near
-                p.drawRoundedRect(QRectF(x - g, mid - bar / 2 - g, self.BAR + 2 * g, bar + 2 * g), g, g)
+            bars.append((x, min(h - 8.0, bar), 0.0))
         p.setBrush(rest)
         for x, bar, _ in bars:
             if x + self.BAR > head:
@@ -987,18 +966,18 @@ class Wave(QWidget):
         p.restore()
         if n:
             at = QPointF(min(w - 5.0, max(5.0, head)), mid)
-            glow_spot(p, at, 30 + 18 * self.bass, self.color, 130 + 110 * self.bass)
+            # The glow has to fade out inside the widget: a radius that fits the height, and dimmer near either end,
+            # or its edge gets cut off in a hard line.
+            radius = min(mid - 3, 22.0)
+            edge = max(0.0, min(1.0, min(at.x(), w - at.x()) / radius))
+            glow_spot(p, at, radius, self.color, (80 + 50 * self.bass) * edge)
             beam = QLinearGradient(0, 0, 0, h)
-            for stop, a in ((0, 0), (0.5, 255), (1, 0)):
+            for stop, a in ((0.15, 0), (0.5, 170), (0.85, 0)):
                 beam.setColorAt(stop, QColor(255, 255, 255, a))
-            p.fillRect(QRectF(at.x() - 0.8, 2, 1.6, h - 4), beam)
+            p.fillRect(QRectF(at.x() - 0.6, 2, 1.2, h - 4), beam)
             p.setBrush(QColor("#ffffff"))
-            rad = 4.2 + 2.2 * self.bass
+            rad = 4.2 + 0.8 * self.bass
             p.drawEllipse(at, rad, rad)
-        for s in self.sparks:
-            fade = 1 - s[4] / s[5]
-            p.setBrush(alpha(mix(self.color, QColor("#ffffff"), 0.35), 230 * fade))
-            p.drawEllipse(QPointF(s[0], s[1]), s[6] * fade, s[6] * fade)
         if self.hover is not None and self.duration > 0 and n:
             text = clock(int(self.hover * self.duration))
             p.setFont(ui_font(11, QFont.DemiBold))
