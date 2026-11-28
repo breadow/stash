@@ -983,6 +983,8 @@ class Window(QWidget):
         self.fx = FX.full(lib.settings.get("fx"))
         self.repeat = lib.settings.get("repeat") if lib.settings.get("repeat") in ("off", "one", "all") else "off"
         self.media_tempo, self.fx_token, self.wanted, self.seek_after, self.fx_panel = 1.0, 0, None, None, None
+        # pausing other players: what's allowed to play alongside Stash, and when we last paused what
+        self.local_on, self.left_play, self.alongside, self.sent_pause = False, 0.0, set(), {}
         self.server, self.tray, self.settings_dialog, self.updating = None, None, None, None
         # the player bar can drive Spotify, a browser tab or any other player Windows knows about
         self.last_active, self.remote_key, self.remote_shown, self.local_peaks = "local", None, None, b""
@@ -2522,15 +2524,24 @@ class Window(QWidget):
         self.at_ms, self.at_time = float(self.player.position()), time.perf_counter()
         self.wake()  # it stops itself once everything has settled
         self.list.viewport().update()
+        was, self.local_on = self.local_on, on
+        if was and not on:
+            self.left_play = time.time()
         if on:
             self.last_active, self.remote_app = "local", None
             if hasattr(self, "previewer"):
                 self.previewer.stop()  # a song from the library takes over from a preview
-            if self.lib.settings.get("pause_others", True):
+            # The next song starting on its own isn't a reason to pause anything: whatever plays now was started
+            # again by you while Stash played (a video, say), so it may keep going.
+            next_song = time.time() - self.left_play < 3
+            if self.lib.settings.get("pause_others", True) and not next_song:
                 for t in self.heard:
-                    if t.playing:
+                    if t.playing and t.app_id not in self.alongside:
                         self.listener.send(t.app_id, "pause")
+                        self.sent_pause[t.app_id] = time.time()
                         t.position, t.updated, t.playing = t.now(), time.time(), False
+        elif state == QMediaPlayer.PausedState and not self.wanted and not self.seek_after:
+            self.alongside = set()  # you paused Stash: next time it plays, it takes over again
         self.refresh_bar()
 
     def on_player_error(self, *_):
@@ -2604,6 +2615,13 @@ class Window(QWidget):
                 t.position, t.updated = pos, when
             else:
                 self.seek_hold = None
+        if self.playing():
+            # Something you started again while Stash plays is meant to play alongside it: don't pause it again
+            # when Stash moves on to another song.
+            before = {t.app_id for t in self.heard if t.playing}
+            for t in tracks:
+                if t.playing and t.app_id not in before and time.time() - self.sent_pause.get(t.app_id, 0) > 2.5:
+                    self.alongside.add(t.app_id)
         self.heard = tracks
         self.show_heard()
         self.refresh_bar()
