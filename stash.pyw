@@ -54,7 +54,7 @@ from PyQt5.QtCore import (QAbstractListModel, QAbstractNativeEventFilter, QByteA
                           QFileSystemWatcher, QMimeData, QModelIndex, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QSize, Qt,
                           QThread, QThreadPool, QTimer, QUrl, QVariantAnimation, pyqtSignal)
 from PyQt5 import sip
-from PyQt5.QtGui import QColor, QPalette, QDesktopServices, QIcon, QPainter, QPixmap
+from PyQt5.QtGui import QColor, QDrag, QPalette, QDesktopServices, QIcon, QPainter, QPixmap
 from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
 from PyQt5.QtMultimediaWidgets import QVideoWidget
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
@@ -2676,6 +2676,10 @@ class Window(QWidget):
                 row.focused = now
                 row.update()
         r = self.remote()
+        if not r:
+            self.followed = None
+        elif r.key != getattr(self, "followed", None) and self.follow(r):
+            self.followed = r.key  # once per song, so picking something else in the list sticks
         if r:
             self.remote_key, self.last_active = r.key, "remote"  # stays the target until Stash plays something
             if self.remote_shown != (r.key, len(r.cover)):
@@ -2839,11 +2843,13 @@ class Window(QWidget):
                 if state == "have" and not os.path.exists(text):
                     self.grabs.pop(t.key)  # deleted or moved since: look again
                     state = "idle"
-                if state == "idle" and self.owned(t):
+                item = self.owned(t) if state == "idle" else None
+                if item:
                     state = "have"
+                path = item.path if item else text if state == "have" else ""
                 focus = self.remote() if self.heard else None
                 row.focused = bool(focus and focus.key == t.key)
-                row.set(t, state, text, self.accent)
+                row.set(t, state, text, self.accent, path)
 
     def owned(self, t):
         """The library item for a track, if we already have it."""
@@ -2868,8 +2874,44 @@ class Window(QWidget):
                 return i
         return None
 
+    def heard_item(self, t):
+        """The library item for a song playing elsewhere, if it's downloaded."""
+        return self.owned(t) or next((i for i in self.items if i.path == self.grabs.get(t.key, ("", ""))[1]), None)
+
+    def follow(self, t):
+        """The song playing in Spotify / the browser is picked in the list when it's in there, like Stash's own song,
+        so it can be dragged out straight away. False while it isn't in the list (not downloaded yet, or filtered out)."""
+        item = self.heard_item(t) if hasattr(self, "model") else None
+        if not item or item not in self.model.rows:
+            return False
+        index = self.model.index(self.model.rows.index(item))
+        self.list.setCurrentIndex(index)
+        self.list.scrollTo(index)
+        return True
+
+    def bar_file(self):
+        """The file behind the song the player bar shows, when there is one."""
+        r = self.remote()
+        item = self.heard_item(r) if r else next((i for i in self.items if i.path == self.current), None)
+        return item.path if item and os.path.isfile(item.path) else ""
+
+    def bar_drag(self):
+        path = self.bar_file()
+        if not path:
+            return False
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(path)])
+        drag = QDrag(self.nowart)
+        drag.setMimeData(mime)
+        pm = self.nowart.pixmap()
+        if pm and not pm.isNull():
+            drag.setPixmap(pm)
+            drag.setHotSpot(pm.rect().center())
+        drag.exec_(Qt.CopyAction | Qt.LinkAction, Qt.CopyAction)  # never moves the library file
+        return True
+
     def show_grabbed(self, t):
-        item = self.owned(t) or next((i for i in self.items if i.path == self.grabs.get(t.key, ("", ""))[1]), None)
+        item = self.heard_item(t)
         if item:
             self.search.clear()
             self.view_key = ("all", None)
@@ -3345,6 +3387,9 @@ class Window(QWidget):
             self.set_drop_row(None)
             return True
         inside = e.source() is self.list
+        if isinstance(e.source(), ListenRow) or e.source() is self.nowart:
+            e.ignore()  # already in the library: dropping it on a folder would only add a copy
+            return True
         if not inside and not e.mimeData().hasUrls():
             return False
         it = self.rail.itemAt(e.pos())
@@ -3414,6 +3459,17 @@ class Window(QWidget):
 
     # ---- events ----------------------------------------------------------
     def eventFilter(self, obj, e):
+        if obj in getattr(self, "bar_labels", ()):  # the player bar's song drags out like one from the list
+            if e.type() == QEvent.MouseButtonPress and e.button() == Qt.LeftButton:
+                self.bar_press, self.bar_dragged = e.globalPos(), False
+            elif e.type() == QEvent.MouseMove and e.buttons() & Qt.LeftButton and getattr(self, "bar_press", None) \
+                    and (e.globalPos() - self.bar_press).manhattanLength() >= QApplication.startDragDistance():
+                self.bar_press = None
+                self.bar_dragged = self.bar_drag()
+                return True
+            elif e.type() == QEvent.MouseButtonRelease and getattr(self, "bar_dragged", False):
+                self.bar_dragged = False  # a drag isn't a click: no album page
+                return True
         if e.type() in (QEvent.MouseButtonDblClick, QEvent.MouseButtonRelease) \
                 and obj in getattr(self, "bar_labels", ()) and e.button() == Qt.LeftButton:
             if e.type() == QEvent.MouseButtonDblClick:

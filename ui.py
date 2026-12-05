@@ -6,10 +6,11 @@ import random
 import time
 import unicodedata
 
-from PyQt5.QtCore import QEasingCurve, QEvent, QObject, QPointF, QRect, QRectF, QSize, Qt, QVariantAnimation, pyqtSignal
-from PyQt5.QtGui import (QBrush, QColor, QFont, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+from PyQt5.QtCore import (QEasingCurve, QEvent, QMimeData, QObject, QPointF, QRect, QRectF, QSize, Qt, QUrl, QVariantAnimation,
+                          pyqtSignal)
+from PyQt5.QtGui import (QBrush, QColor, QDrag, QFont, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
                          QRadialGradient, QRawFont, QStaticText, QTransform)
-from PyQt5.QtWidgets import (QAbstractButton, QComboBox, QFrame, QListView, QMenu, QPushButton, QProxyStyle, QSizePolicy, QSlider, QStyle, QStyledItemDelegate,
+from PyQt5.QtWidgets import (QAbstractButton, QApplication, QComboBox, QFrame, QListView, QMenu, QPushButton, QProxyStyle, QSizePolicy, QSlider, QStyle, QStyledItemDelegate,
                              QToolTip, QWidget)
 from PyQt5.QtWidgets import QGraphicsDropShadowEffect, QGraphicsEffect
 
@@ -790,12 +791,12 @@ class ListenRow(QWidget):
     def __init__(self):
         super().__init__()
         self.track, self.state, self.text, self.pm, self.color = None, "idle", "", None, QColor(ACCENT)
-        self.focused = False
+        self.focused, self.path, self.press = False, "", None  # path: the library file, once it's downloaded
         self.setFixedHeight(58)
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
 
-    def set(self, track, state, text, color):
+    def set(self, track, state, text, color, path=""):
         if track.cover and (self.pm is None or self.track is None or self.track.key != track.key
                             or len(self.track.cover) != len(track.cover)):
             pm = QPixmap()
@@ -803,7 +804,8 @@ class ListenRow(QWidget):
         elif not track.cover:
             self.pm = None
         self.track, self.state, self.text, self.color = track, state, text, color
-        tip = {"have": "Already in your library: the tick shows it", "busy": "Downloading",
+        self.path = path if state == "have" and path and os.path.isfile(path) else ""
+        tip = {"have": "Already in your library: the tick shows it. Drag the song into another app", "busy": "Downloading",
                "failed": text + " The button tries again"}.get(state, "The button downloads it")
         self.setToolTip(f"{track.label}" + chr(10) + f"Click to control {track.app} from the player, double-click to "
                         "play / pause" + chr(10) + tip)
@@ -819,15 +821,38 @@ class ListenRow(QWidget):
     def on_button(self, pos):
         return pos.x() >= self.width() - 46
 
+    def mousePressEvent(self, e):
+        self.press = e.pos() if e.button() == Qt.LeftButton else None
+
     def mouseMoveEvent(self, e):
+        self.update()
+        if (self.press is not None and e.buttons() & Qt.LeftButton and self.path
+                and (e.pos() - self.press).manhattanLength() >= QApplication.startDragDistance()):
+            self.press = None
+            self.drag_out()
+
+    def drag_out(self):
+        """Downloaded: the song drags out like one from the list, straight into an editor or a folder."""
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(self.path)])
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        if self.pm:
+            drag.setPixmap(self.pm)
+            drag.setHotSpot(self.pm.rect().center())
+        self.ignore_release = True  # a drag isn't a click
+        drag.exec_(Qt.CopyAction | Qt.LinkAction, Qt.CopyAction)  # never moves the library file
+        self.ignore_release = False
         self.update()
 
     def mouseDoubleClickEvent(self, e):
+        self.press = None
         if e.button() == Qt.LeftButton and self.track and not self.on_button(e.pos()):
             self.toggle.emit(self.track)
             self.ignore_release = True
 
     def mouseReleaseEvent(self, e):
+        self.press = None
         if getattr(self, "ignore_release", False):  # the second half of a double-click
             self.ignore_release = False
             return
