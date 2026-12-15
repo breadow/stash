@@ -48,6 +48,7 @@ pub enum Event {
     Notes(String),
 }
 pub struct App {
+    pub updates: crate::update::Updates,
     pub ctx: Context,
     pub p: Profile,
     pub player: Player,
@@ -123,6 +124,7 @@ impl App {
         player.muted = p.settings.muted;
         let mut app = Self {
             ctx: ctx.clone(),
+            updates: crate::update::Updates::new(test),
             p,
             player,
             dialog: Dialog::None,

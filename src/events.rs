@@ -261,6 +261,9 @@ impl App {
         }
     }
     pub fn poll(&mut self) {
+        if self.updates.poll(self.p.settings.update_minutes, &self.ctx) {
+            self.say("Update ready. Quit Stash to install or restart from Settings.")
+        }
         while let Ok(e) = self.rx.try_recv() {
             self.event(e)
         }
@@ -681,5 +684,6 @@ impl eframe::App for App {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.save();
         self.player.reset();
+        self.updates.exit();
     }
 }

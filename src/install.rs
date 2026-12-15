@@ -58,7 +58,7 @@ pub fn link_app(exe: &Path, migrating: bool) -> Result<()> {
     }
     Ok(())
 }
-fn copy_app(src: &Path, dir: &Path) -> Result<PathBuf> {
+pub(crate) fn copy_app(src: &Path, dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let exe = dir.join("Stash.exe");
     if exe.is_file() && src.canonicalize()? == exe.canonicalize()? {
@@ -79,7 +79,7 @@ pub fn install() -> Result<()> {
         "Stash requires FFmpeg. Install Gyan.FFmpeg with Windows Package Manager, accept its package and source agreements, then install Stash for this account?"
     };
     if MessageDialog::new()
-        .set_title("Install Stash 2.0.0")
+        .set_title(concat!("Install Stash ", env!("CARGO_PKG_VERSION")))
         .set_description(message)
         .set_buttons(MessageButtons::YesNo)
         .show()
@@ -113,6 +113,7 @@ pub fn install() -> Result<()> {
     std::process::Command::new(&exe)
         .current_dir(dir)
         .arg("--migrate")
+        .arg("--from-setup")
         .spawn()?;
     Ok(())
 }

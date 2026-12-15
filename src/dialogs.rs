@@ -480,20 +480,52 @@ impl App {
 (319.,"Start with Windows","Stash waits in the tray, so the hotkey works straight away.".into()),
 (383.,"Pause Spotify and the browser when Stash plays","So two songs never play over each other.".into()),
 (448.,"When you close the window","Choose what happens to playback and downloads.".into()),
-(566.,"Check for updates","Stash 2.0.0 · View the latest release on GitHub.".into()),
+(566.,"Check for updates",self.updates.status.clone()),
 (692.,"Open Stash","Global shortcut. Changes take effect after restart.".into()),
 (762.,"Download what's playing","Save the track playing in Spotify or your browser.".into())]{
- txt(&p,x+18.,y+dy,490.,name,14.,TEXT);let gal=p.layout(desc,font(13.,"regular"),dim,if dy==55.{426.}else{462.});p.galley(pos2(x+18.,y+dy+11.),gal,dim);
+ txt(&p,x+18.,y+dy,490.,name,14.,TEXT);let gal=p.layout(desc,font(13.,"regular"),dim,if dy==55.{426.}else if dy==566.{300.}else{462.});p.galley(pos2(x+18.,y+dy+11.),gal,dim);
  }
-        if button(
-            ui,
-            rc(x + 494., y + 559., 158., 35.),
-            "Latest release",
-            false,
-        ) {
-            ui.ctx().open_url(OpenUrl::new_tab(
-                "https://github.com/breadow/stash/releases/latest",
-            ));
+        let intervals = crate::update::INTERVALS;
+        let minutes = &mut self.p.settings.update_minutes;
+        let current = intervals
+            .iter()
+            .find(|(n, _)| n == minutes)
+            .map(|(_, label)| *label)
+            .unwrap_or("Custom");
+        ui.scope_builder(
+            UiBuilder::new().max_rect(rc(x + 334., y + 561., 164., 35.)),
+            |ui| {
+                ComboBox::from_id_salt("updates")
+                    .width(161.)
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (n, label) in intervals {
+                            if ui.selectable_value(minutes, n, label).changed() {
+                                self.p.dirty = true;
+                            }
+                        }
+                    });
+            },
+        );
+        let ready = self.updates.ready();
+        let label = if ready {
+            "Restart now"
+        } else if self.updates.busy() {
+            "Checking…"
+        } else {
+            "Check now"
+        };
+        if button(ui, rc(x + 509., y + 559., 143., 35.), label, ready) {
+            if ready {
+                if self.downloads == 0 {
+                    self.updates.restart = true;
+                    self.close()
+                } else {
+                    self.updates.status = "Wait for active downloads before restarting.".into()
+                }
+            } else {
+                self.updates.start(true, ui.ctx())
+            }
         }
         for offset in [114., 177., 355., 419., 733.] {
             line(&p, x + 18., y + offset, x + 650., y + offset, white(20))

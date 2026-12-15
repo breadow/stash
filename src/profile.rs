@@ -52,7 +52,7 @@ impl Default for Settings {
             startup: false,
             resume_path: String::new(),
             resume_at: 0.,
-            update_minutes: 0,
+            update_minutes: 60,
             extra: HashMap::new(),
         }
     }

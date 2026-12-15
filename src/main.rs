@@ -13,6 +13,7 @@ mod player;
 mod profile;
 mod skin;
 mod sources;
+mod update;
 mod view;
 mod window;
 
@@ -22,6 +23,12 @@ fn main() -> eframe::Result<()> {
     let test = std::env::args().any(|a| a == "--verify");
     unsafe {
         let _ = windows::Win32::System::Ole::OleInitialize(None);
+    }
+    if std::env::args().nth(1).as_deref() == Some("--finish-update") {
+        if let Err(e) = update::finish() {
+            update::error(&e.to_string());
+        }
+        return Ok(());
     }
     if !test && std::env::args().any(|a| a == "--install") {
         if let Err(e) = install::install() {
@@ -163,6 +170,9 @@ fn main() -> eframe::Result<()> {
     };
     if !test {
         profile.settings.startup = install::has_startup();
+        if profile.settings.update_minutes==0&&std::env::args().any(|a|a=="--from-setup")&&rfd::MessageDialog::new().set_title("Stash updates").set_description("Automatic updates are off. Check hourly and install verified updates when you quit Stash?").set_buttons(rfd::MessageButtons::YesNo).show()==rfd::MessageDialogResult::Yes{
+        profile.settings.update_minutes=60;profile.dirty=true;
+        }
         if migrate && let Ok(exe) = std::env::current_exe() {
             if let Err(e) = install::link_app(&exe, true) {
                 rfd::MessageDialog::new()
