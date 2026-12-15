@@ -1,5 +1,3 @@
-__pycache__/
-*.pyc
-.venv/
-dist/
-sort_once.py
+/target/
+/local/
+/dist/

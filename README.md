@@ -1,18 +1,21 @@
 # Stash
 
-Your songs, videos and sound effects, one hotkey away (Ctrl+Alt+Space). For Windows 10 and 11.
+A Windows music and media library written in Rust. Search your library, play audio and video, organise favourites, preview tracks and export songs with effects.
 
-- Sorted library: Songs, Videos, SFX, Images and Files, with genre folders
-- Covers, artist and album info found automatically
-- Paste a YouTube, SoundCloud or Spotify link to download it, or press Ctrl+Alt+D to grab whatever is playing in Spotify or your browser
-- Drag files straight into your video editor
-- Sound effects: nightcore, slowed + reverb, bass boost, 8D and more, and save a copy with the effect baked in
-- Updates itself
+## Windows 10 and 11, x64
 
-## Install
+1. Download [Stash-setup.zip](https://github.com/breadow/stash/releases/latest/download/Stash-setup.zip) and extract it.
+2. Quit any running copy of Stash. Double-click **Install Stash.bat**.
+3. Confirm the per-user installation. Setup offers to install FFmpeg through Windows Package Manager if needed.
 
-1. Download **Stash-setup.zip** from the [latest release](../../releases/latest).
-2. Unzip it, then double-click **Install Stash.bat**. If Windows says "Windows protected your PC", click *More info*, then *Run anyway*.
-3. It installs Python, ffmpeg and Deno if you don't have them, then opens Stash.
+The app and installer run without Python. They use FFmpeg and FFprobe. Open Stash with Ctrl+Alt+Space or use Ctrl+Alt+D to grab the current track.
 
-Stash checks for updates by itself. Change how often in Settings (the gear next to the search box).
+## Upgrading from 1.4.3
+
+If updates are enabled, let Stash download the update and restart it. The old updater runs a small compatibility launcher included only in stash-app.zip. It starts the native executable and redirects existing Desktop and Start menu shortcuts. If you disabled automatic updates, use the setup package above.
+
+Your media stays where it is. Stash continues to use your existing profile and saves previous settings, favourites and metadata under %LOCALAPPDATA%\\Stash\\before-v2. Old pinned shortcuts may need re-pinning. Version 2.0.0 links to new releases in Settings. Future upgrades require running setup manually.
+
+## Build
+
+Use a Windows x64 Rust GNU toolchain, MinGW-w64 GCC, windres, rustfmt, FFmpeg and FFprobe. Run local-build.cmd to test, build and verify local\\Stash.exe with generated media. Run gnu.cmd test --release catalogues -- --ignored --nocapture for optional online search checks.
